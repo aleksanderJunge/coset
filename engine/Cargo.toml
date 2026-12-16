@@ -1,0 +1,19 @@
+[package]
+name = "coset-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+automerge = {version = "=0.10.0", features = ["utf16-indexing"]}
+base64.workspace = true
+blake3.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization = "0.1"
+ignore = "0.4"

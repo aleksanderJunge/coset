@@ -1,0 +1,43 @@
+\documentclass[11pt]{article}
+\input{preamble}
+
+\title{The Shape of Sound}
+\author{Mira Holm \and Elias Chen}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Two pure tones, played together, produce a pulse
+that neither contains alone. We study how the
+distance between their frequencies determines
+the rhythm of the resulting sound.
+\end{abstract}
+
+\section{Superposition}
+
+Consider two oscillations of equal amplitude
+with frequencies $f_1$ and $f_2$. Their sum
+at time $t$ is
+\begin{equation}
+  y(t) = \sin(2\pi f_1 t) + \sin(2\pi f_2 t).
+  \label{eq:signal}
+\end{equation}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=\linewidth]{figures/beats}
+  \caption{Two nearby tones and their envelope.}
+  \label{fig:beats}
+\end{figure}
+
+Where the waves align, the sound grows louder.
+Half a beat later, the waves cancel and the
+room falls quiet.
+
+\input{sections/analysis}
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

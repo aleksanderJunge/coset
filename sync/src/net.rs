@@ -1,0 +1,236 @@
+use crate::store::{Store, PRESENCE};
+use crate::wire::{websocket_config, Control, Hello, Invite};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use coset_core::{digest, encode};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::{interval, sleep, timeout, Instant};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Bytes, Message},
+};
+
+#[derive(Clone, Debug)]
+pub enum Signal {
+    Changed,
+    Presence(Vec<u8>),
+}
+pub enum Input {
+    Received {
+        kind: u8,
+        body: Vec<u8>,
+        epoch: String,
+        ack: oneshot::Sender<Result<()>>,
+    },
+    Presence(Vec<u8>),
+    Status {
+        online: bool,
+        synced: bool,
+        note: String,
+    },
+}
+pub struct Event {
+    pub generation: u64,
+    pub slot: usize,
+    pub input: Input,
+}
+pub struct Link {
+    pub invite: Invite,
+    pub endpoint: String,
+    pub create_token: Option<String>,
+    pub home: PathBuf,
+    pub slot: usize,
+    pub generation: u64,
+    pub input: mpsc::Sender<Event>,
+    pub signal: broadcast::Sender<Signal>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Progress {
+    epoch: String,
+    read: i64,
+    sent: i64,
+}
+
+impl Link {
+    async fn emit(&self, input: Input) -> Result<()> {
+        self.input
+            .send(Event {
+                generation: self.generation,
+                slot: self.slot,
+                input,
+            })
+            .await
+            .map_err(|_| anyhow!("Service stopped"))
+    }
+    async fn status(&self, online: bool, synced: bool, note: &str) -> Result<()> {
+        self.emit(Input::Status {
+            online,
+            synced,
+            note: note.to_string(),
+        })
+        .await
+    }
+    pub async fn run(self) {
+        let mut wait = 1;
+        loop {
+            let at = Instant::now();
+            let reason = match self.attempt().await {
+                Ok(()) => "Disconnected".to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            if self.status(false, false, &reason).await.is_err() {
+                break;
+            }
+            if at.elapsed() > Duration::from_secs(8) {
+                wait = 1;
+            }
+            sleep(Duration::from_secs(wait)).await;
+            wait = (wait * 2).min(16);
+        }
+    }
+    async fn attempt(&self) -> Result<()> {
+        let mut outgoing = self.signal.subscribe();
+        let db = Store::open(&self.home)?;
+        let room = self.invite.room();
+        let index = format!(
+            "link:{}",
+            digest(format!("{}-{room}", self.endpoint).as_bytes())
+        );
+        let mut state: Progress = db.get(&index)?.unwrap_or_default();
+        let (mut ws, _) = timeout(
+            Duration::from_secs(12),
+            connect_async_with_config(&self.endpoint, Some(websocket_config()), true),
+        )
+        .await
+        .context("Connection timed out")??;
+        let hello = Hello {
+            version: 1,
+            room,
+            epoch: state.epoch.clone(),
+            after: state.read,
+            create: self.create_token.clone(),
+        };
+        ws.send(Message::Text(serde_json::to_string(&hello)?.into()))
+            .await?;
+        let initial = timeout(Duration::from_secs(12), ws.next())
+            .await?
+            .context("Relay closed")??;
+        let (epoch, through) = match serde_json::from_str::<Control>(initial.to_text()?)? {
+            Control::Welcome { epoch, through } => (epoch, through),
+            Control::Error { message } => bail!("{message}"),
+            _ => bail!("Bad relay handshake"),
+        };
+        ensure!(
+            epoch.len() <= 128 && !epoch.is_empty() && through >= 0,
+            "Invalid relay epoch"
+        );
+        if state.epoch != epoch || state.read > through {
+            state = Progress {
+                epoch: epoch.clone(),
+                read: 0,
+                sent: 0,
+            };
+            db.set(&index, &state)?;
+        }
+        let mut ticker = interval(Duration::from_secs(8));
+        let mut last = Instant::now();
+        let mut dirty = true;
+        // Pipeline short edits over high-latency links. Only acknowledge
+        // contiguous receipts and leave a single large asset in flight.
+        let mut waiting = VecDeque::<(String, i64, usize)>::new();
+        let mut pending_bytes = 0;
+        let mut synced = false;
+        self.status(true, false, "Catching up").await?;
+        loop {
+            while dirty && waiting.len() < 24 && pending_bytes < 262_144 && state.read >= through {
+                let sent = waiting.back().map(|(_, seq, _)| *seq).unwrap_or(state.sent);
+                if let Some(record) = db.next(sent, &epoch)? {
+                    if synced {
+                        self.status(true, false, "Sending edits").await?;
+                        synced = false;
+                    }
+                    let packet = self.invite.seal(record.kind, &record.bytes)?;
+                    pending_bytes += packet.len();
+                    waiting.push_back((encode(&packet[1..33]), record.seq, packet.len()));
+                    timeout(
+                        Duration::from_secs(35),
+                        ws.send(Message::Binary(packet.into())),
+                    )
+                    .await??;
+                } else {
+                    dirty = false;
+                }
+            }
+            if waiting.is_empty() && !dirty && !synced {
+                self.status(true, true, "Up to date").await?;
+                synced = true;
+            }
+            tokio::select! {
+                _=ticker.tick()=>{
+                    ensure!(last.elapsed()<Duration::from_secs(40),"Relay timed out");
+                    ws.send(Message::Ping(Bytes::new())).await?;
+                    dirty=true;
+                }
+                next=outgoing.recv()=>match next{
+                    Ok(Signal::Changed)|Err(broadcast::error::RecvError::Lagged(_))=>{dirty=true;},
+                    Ok(Signal::Presence(data))=>{
+                        ws.send(Message::Binary(self.invite.seal(PRESENCE,&data)?.into())).await?;
+                    }
+                    Err(broadcast::error::RecvError::Closed)=>return Ok(()),
+                },
+                msg=ws.next()=>{
+                    last=Instant::now();
+                    match msg.transpose()?{
+                        None|Some(Message::Close(_))=>return Ok(()),
+                        Some(Message::Ping(_))=>ws.flush().await?,
+                        Some(Message::Pong(_))=>{},
+                        Some(Message::Binary(frame))=>{
+                            ensure!(frame.len()>=8,"Incomplete relay message");
+                            let seq=i64::from_be_bytes(frame[..8].try_into()?);
+                            let (kind,body)=self.invite.open(&frame[8..])?;
+                            if kind==PRESENCE{
+                                ensure!(seq==0,"Invalid presence");
+                                self.emit(Input::Presence(body)).await?;
+                            }else{
+                                ensure!(seq>state.read,"Out of sequence");
+                                let (tx,rx)=oneshot::channel();
+                                self.emit(Input::Received{kind,body,epoch:epoch.clone(),ack:tx}).await?;
+                                rx.await??;
+                                state.read=seq;
+                                db.set(&index,&state)?;
+                            }
+                        }
+                        Some(Message::Text(t))=>match serde_json::from_str::<Control>(&t)?{
+                            Control::Ack{tag}=>{
+                                let(expected,seq,len)=waiting.pop_front().context("Unexpected receipt")?;
+                                pending_bytes-=len;
+                                ensure!(tag==expected,"Invalid receipt");
+                                state.sent=seq;
+                                db.set(&index,&state)?;
+                            }
+                            Control::Error{message}=>bail!("{message}"),
+                            _=>bail!("Unexpected control"),
+                        }
+                        _=>bail!("Unsupported packet"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[allow(deprecated)] // Mirror the builder used by tokio-tungstenite 0.28.
+    fn wss_has_a_tls_provider() {
+        // The WebSocket crate leaves provider choice to the application.
+        // This panics if Cargo features no longer select exactly one provider.
+        let _ = rustls::ClientConfig::builder();
+    }
+}

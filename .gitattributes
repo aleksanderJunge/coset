@@ -1,0 +1,5 @@
+*.pdf binary
+*.png binary
+*.icns binary
+# Keep upstream copyright and license texts intact.
+docs/ThirdParty.txt -whitespace

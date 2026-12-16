@@ -1,0 +1,18 @@
+coset.petitnau.com {
+    @session {
+        path /sync /sync/
+        header Upgrade websocket
+    }
+    handle @session {
+        reverse_proxy 127.0.0.1:7654
+    }
+    handle /sync {
+        respond "WebSocket upgrade required" 426
+    }
+    handle /healthz {
+        respond "Coset gateway" 200
+    }
+    handle {
+        redir https://github.com/petitnau/coset 302
+    }
+}

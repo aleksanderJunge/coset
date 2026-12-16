@@ -1,0 +1,30 @@
+% Layout of this short research note
+\usepackage[paperwidth=167mm,paperheight=228mm,
+  top=17mm,bottom=19mm,left=18mm,right=18mm]{geometry}
+\usepackage{amsmath,graphicx,mathpazo,xcolor}
+\usepackage[scaled=.90]{helvet}
+\definecolor{ink}{HTML}{18262F}
+\definecolor{accent}{HTML}{146C67}
+\AtBeginDocument{\color{ink}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{.43em}
+\setlength{\intextsep}{10pt}
+\setlength{\abovedisplayskip}{8pt}
+\setlength{\belowdisplayskip}{8pt}
+\setlength{\emergencystretch}{1em}
+\makeatletter
+\renewcommand{\and}{\quad\textcolor{accent}{\textbullet}\quad}
+\renewcommand{\maketitle}{%
+  \noindent{\sffamily\bfseries\footnotesize\color{accent}%
+    ACOUSTICS\quad/\quad RESEARCH NOTE\hfill 01}\par
+  \vspace{1pt}{\color{accent}\hrule height .7pt}
+  \vspace{15pt}{\fontsize{26}{30}\selectfont\bfseries\@title\par}
+  \vspace{1pt}{\large\@author\par}\vspace{12pt}}
+\renewenvironment{abstract}
+  {\noindent\begingroup\small\linespread{1.04}\selectfont
+    \textbf{\textcolor{accent}{Abstract.}}\enspace\ignorespaces}
+  {\par\endgroup\vspace{3pt}}
+\renewcommand\section{\@startsection{section}{1}{0pt}
+  {2.1ex plus .6ex minus .2ex}{.55ex}
+  {\normalfont\Large\bfseries}}
+\makeatother

@@ -1,0 +1,101 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=14.0
+export CFLAGS="${CFLAGS:--mmacosx-version-min=14.0}"
+build=.build/Local
+id=studio.coset.local
+sparkle=$(scripts/sparkle.sh)
+swiftflags=(-O -whole-module-optimization)
+more=()
+case "${1:-}" in
+    --release)
+        build=.build/Release
+        id=studio.coset.editor
+        ;;
+    --tests|--qa)
+        build=.build/QA
+        id=studio.coset.qa
+        if [[ "$1" == "--tests" ]]; then
+            build=.build/Checks
+            id=studio.coset.checks
+        fi
+        swiftflags=(-Onone -D COSET_QA -j 5)
+        more+=(tests/QA.swift)
+        ;;
+    "") ;;
+    *) echo "Use scripts/build.sh [--release|--tests|--qa]" >&2; exit 2 ;;
+esac
+mkdir -p .build/modules "$build"
+stage=$(mktemp -d "$PWD/.build/bundle-XXXXXX")
+app="$stage/Coset.app/Contents"
+mkdir -p "$app/"{Resources,MacOS,Helpers,Frameworks}
+if [[ ! -f .build/Coset.icns || scripts/icon.swift -nt .build/Coset.icns || brand/Monogram.svg -nt .build/Coset.icns ]]; then
+    swiftc -module-cache-path .build/modules scripts/icon.swift -o .build/MakeIcon
+    .build/MakeIcon .build/Coset.iconset
+fi
+cp mac/Info.plist "$app/Info.plist"
+if [[ "$id" != studio.coset.editor ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $id" "$app/Info.plist"
+    for property in CFBundleURLTypes CFBundleDocumentTypes SUFeedURL; do
+        /usr/libexec/PlistBuddy -c "Delete :$property" "$app/Info.plist"
+    done
+fi
+ditto "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle.framework"
+cp "$sparkle/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"
+cp .build/Coset.icns .build/MenuTemplate.png docs/ThirdParty.txt mac/Resources/* "$app/Resources/"
+ditto demo "$app/Resources/Example"
+archs=("$(uname -m)")
+if [[ "$id" == studio.coset.editor ]]; then
+    archs=(arm64 x86_64)
+    # Keep local paths out of distributed panic locations.
+    export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
+    export CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
+fi
+for arch in "${archs[@]}"; do
+    rustarch=$arch
+    if [[ "$arch" == arm64 ]]; then rustarch=aarch64; fi
+    if [[ "$id" == studio.coset.editor ]]; then
+        cargo build --locked --release --target "$rustarch-apple-darwin"
+        rust="$PWD/target/$rustarch-apple-darwin/release"
+    else
+        cargo build --locked --release
+        rust="$PWD/target/release"
+    fi
+    dir="$stage/$arch"
+    mkdir -p "$dir"
+    common=(-parse-as-library -swift-version 5 -target "$arch-apple-macos14.0" -module-cache-path .build/modules -file-prefix-map "$HOME=~")
+    swiftc "${common[@]}" "${swiftflags[@]}" -import-objc-header mac/Bridge.h -L "$rust" -lcoset_core \
+        -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
+        mac/Coset/*.swift ${more[@]+"${more[@]}"} -o "$dir/Coset"
+    swiftc "${common[@]}" "${swiftflags[@]}" mac/Status.swift -o "$dir/CosetStatus"
+    cp "$rust/coset" "$dir/Service"
+done
+for name in Coset CosetStatus Service; do
+    case "$name" in
+        Coset) output="$app/MacOS/Coset" ;;
+        CosetStatus) output="$app/Helpers/CosetStatus" ;;
+        Service) output="$app/Helpers/coset" ;;
+    esac
+    if [[ ${#archs[@]} == 1 ]]; then
+        cp "$stage/${archs[0]}/$name" "$output"
+    else
+        lipo -create "$stage/arm64/$name" "$stage/x86_64/$name" -output "$output"
+        lipo "$output" -verify_arch arm64 x86_64
+    fi
+done
+if [[ "$id" == studio.coset.editor ]]; then
+    # Strip the linker's debug map, which can retain absolute archive paths.
+    strip -S "$app/MacOS/Coset"
+    if LC_ALL=C grep -aFq "$HOME/" "$app/MacOS/Coset" "$app/Helpers/"*; then
+        echo "Private build paths found in the release" >&2
+        exit 1
+    fi
+fi
+codesign --force --sign - "$app/Helpers/CosetStatus"
+codesign --force --sign - "$app/Helpers/coset"
+codesign --force --sign - "$stage/Coset.app"
+codesign --verify --deep --strict "$stage/Coset.app"
+if [[ -e "$build/Coset.app" ]]; then mv "$build/Coset.app" "$stage/Previous.app"; fi
+mv "$stage/Coset.app" "$build/Coset.app"
+echo "$PWD/$build/Coset.app"

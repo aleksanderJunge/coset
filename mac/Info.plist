@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Coset</string>
+  <key>CFBundleDisplayName</key><string>Coset</string>
+  <key>CFBundleExecutable</key><string>Coset</string>
+  <key>CFBundleIdentifier</key><string>studio.coset.editor</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>SUFeedURL</key><string>https://github.com/petitnau/coset/releases/latest/download/appcast.xml</string>
+  <key>SUPublicEDKey</key><string>RRHkoG86HfIW5oxSuQD6EWTeYXOYysVYag8XZKuXfcs=</string>
+  <key>SURequireSignedFeed</key><true/>
+  <key>SURequireFeedBundleIdentifier</key><true/>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
+  <key>SUSignedFeedFailureExpirationInterval</key><integer>0</integer>
+  <key>SUEnableAutomaticChecks</key><true/>
+  <key>SUAutomaticallyUpdate</key><true/>
+  <key>SUAllowsAutomaticUpdates</key><true/>
+  <key>SUScheduledCheckInterval</key><integer>86400</integer>
+  <key>SUEnableSystemProfiling</key><false/>
+  <key>SUEnableJavaScript</key><false/>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleIconFile</key><string>Coset.icns</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Connect to coauthors when you enable nearby sharing or join a nearby project.</string>
+  <key>CFBundleDocumentTypes</key>
+  <array><dict>
+    <key>CFBundleTypeName</key><string>LaTeX source</string>
+    <key>CFBundleTypeExtensions</key><array><string>tex</string><string>ltx</string><string>bib</string></array>
+    <key>CFBundleTypeRole</key><string>Editor</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+  </dict></array>
+  <key>CFBundleURLTypes</key><array><dict>
+    <key>CFBundleURLName</key><string>Coset collaboration invite</string>
+    <key>CFBundleURLSchemes</key><array><string>coset</string></array>
+  </dict></array>
+</dict></plist>
