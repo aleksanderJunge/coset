@@ -1,0 +1,194 @@
+import AppKit
+import PDFKit
+
+/// PDFKit can draw one page using multiple asynchronous tiles. A bounding
+/// rectangle alone can hide a hole between tiles. Subtract each covered area.
+struct PaperTiles {
+    private var tiles: [ObjectIdentifier: [CGRect]] = [:]
+    mutating func add(_ id: ObjectIdentifier, _ area: CGRect) {
+        guard !area.isEmpty, !area.isInfinite else { return }
+        tiles[id, default: []].append(area)
+    }
+    func covers(_ id: ObjectIdentifier, _ area: CGRect) -> Bool {
+        guard let rectangles = tiles[id] else { return false }
+        var pending = [area]
+        for rect in rectangles {
+            var next = [CGRect]()
+            for part in pending {
+                let hit = rect.intersection(part)
+                if hit.isEmpty {
+                    next.append(part)
+                    continue
+                }
+                if hit.minX > part.minX {
+                    next.append(part.divided(atDistance: hit.minX - part.minX, from: .minXEdge).slice)
+                }
+                if hit.maxX < part.maxX {
+                    next.append(part.divided(atDistance: part.maxX - hit.maxX, from: .maxXEdge).slice)
+                }
+                if hit.minY > part.minY {
+                    next.append(CGRect(x: hit.minX, y: part.minY, width: hit.width, height: hit.minY - part.minY))
+                }
+                if hit.maxY < part.maxY {
+                    next.append(CGRect(x: hit.minX, y: hit.maxY, width: hit.width, height: part.maxY - hit.maxY))
+                }
+            }
+            if next.isEmpty { return true }
+            pending = next
+        }
+        return false
+    }
+}
+
+/// Keep the old PDFKit surface intact while the next paper draws behind it.
+/// At most one replacement is being rendered. A burst of new results keeps
+/// only the newest queued data, so a busy editor can still make progress.
+final class PaperStack: NSView {
+    private weak var project: Project?
+    private(set) var front = PaperView()
+    private(set) var staging: PaperView?
+    private var position: PaperView.Reading?
+    private var queued: Data?
+    private var tiles = PaperTiles()
+    private var check: DispatchWorkItem?
+    private var deadline: DispatchWorkItem?
+    #if COSET_QA
+        private(set) var readySwaps = 0
+        private(set) var fallbackSwaps = 0
+    #endif
+
+    init(project: Project) {
+        self.project = project
+        super.init(frame: .zero)
+        wantsLayer = true
+        project.preview = front
+        front.configure(project)
+        attach(front)
+    }
+    required init?(coder: NSCoder) { fatalError("No storyboard") }
+    private func attach(_ view: PaperView) {
+        view.frame = bounds
+        view.wantsLayer = true
+        view.autoresizingMask = [.width, .height]
+        addSubview(view, positioned: .below, relativeTo: nil)
+    }
+    func update(_ data: Data?) {
+        guard let data else {
+            discard()
+            front.replace(nil)
+            return
+        }
+        if data == front.displayed {
+            if staging != nil { discard() }
+            return
+        }
+        if let staging {
+            queued = staging.displayed == data ? nil : data
+            return
+        }
+        guard front.document != nil, window != nil, bounds.width > 1, bounds.height > 1 else {
+            front.replace(data)
+            return
+        }
+        let next = PaperView(frame: bounds)
+        next.configure(nil)
+        attach(next)
+        staging = next
+        let reading = front.reading
+        position = reading
+        next.tileDrawn = { [weak self, weak next] id, area, scale in
+            guard let self, let next, self.staging === next, scale + 0.01 >= next.scaleFactor else { return }
+            self.tiles.add(id, area)
+            self.scheduleCheck()
+        }
+        next.replace(data, at: reading)
+        guard next.document != nil else {
+            discard()
+            return
+        }
+        next.layoutSubtreeIfNeeded()
+        // PDFKit can finish its first scroll layout on the following run loop.
+        DispatchQueue.main.async { [weak self, weak next] in
+            guard let self, let next, self.staging === next else { return }
+            self.align(next, to: self.front.reading)
+        }
+        // Occluded windows and some nonstandard PDF crop boxes can prevent
+        // PDFKit reporting a complete visible region. Do not stall indefinitely.
+        let limit = DispatchWorkItem { [weak self, weak next] in
+            guard let self, let next, self.staging === next else { return }
+            self.present(next, timeout: true)
+        }
+        deadline = limit
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: limit)
+    }
+    private func align(_ view: PaperView, to reading: PaperView.Reading) {
+        if position?.scale != reading.scale || position?.size != reading.size { tiles = PaperTiles() }
+        position = reading
+        view.align(to: reading)
+        view.displayIfNeeded()
+        scheduleCheck()
+    }
+    private func scheduleCheck() {
+        guard check == nil else { return }
+        // Give Core Animation a frame to publish tiles after the last callback.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let next = self.staging else { return }
+            self.check = nil
+            self.present(next, timeout: false)
+        }
+        check = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
+    }
+    private func drawn(_ view: PaperView) -> Bool {
+        let pages = view.visiblePages
+        guard !pages.isEmpty else { return false }
+        return pages.allSatisfy { page in
+            let visible = view.convert(view.bounds, to: page).intersection(page.bounds(for: view.displayBox))
+            return visible.isEmpty || tiles.covers(ObjectIdentifier(page), visible)
+        }
+    }
+    private func present(_ next: PaperView, timeout: Bool) {
+        guard staging === next else { return }
+        let current = front.reading
+        if current != position {
+            align(next, to: current)
+            if !timeout { return }
+        }
+        let ready = drawn(next)
+        guard ready || timeout else { return }
+        #if COSET_QA
+            if ready { readySwaps += 1 } else { fallbackSwaps += 1 }
+        #endif
+        let latest = queued
+        let old = front
+        let hadFocus = (window?.firstResponder as? NSView)?.isDescendant(of: old) == true
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            next.copySelection(from: old)
+            old.project = nil
+            next.project = project
+            front = next
+            project?.preview = next
+            staging = nil
+            next.tileDrawn = nil
+            old.removeFromSuperview()
+            if hadFocus { window?.makeFirstResponder(next) }
+        }
+        discard()
+        front.report()
+        if let latest { update(latest) }
+    }
+    private func discard() {
+        check?.cancel()
+        deadline?.cancel()
+        check = nil
+        deadline = nil
+        staging?.tileDrawn = nil
+        staging?.removeFromSuperview()
+        staging = nil
+        position = nil
+        queued = nil
+        tiles = PaperTiles()
+    }
+}

@@ -43,7 +43,13 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 9) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 45, height: 45)
-                Text("Coset").font(.system(size: 26, weight: .semibold, design: .serif)).tracking(-0.7)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Coset").font(.system(size: 26, weight: .semibold, design: .serif)).tracking(-0.7)
+                    #if COSET_NIGHTLY
+                        Text("NIGHTLY").font(.system(size: 10, weight: .bold)).tracking(1.2)
+                            .foregroundStyle(Paint.accent)
+                    #endif
+                }
             }
             .padding(.leading, 4).padding(.bottom, 24)
             Subheading("Library").padding(.leading, 10).padding(.bottom, 5)

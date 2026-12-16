@@ -1,4 +1,6 @@
 import AppKit
+import PDFKit
+import SwiftUI
 
 enum QA {
     static var dir: URL { CosetApp.shared.home.appendingPathComponent("Captures") }
@@ -79,6 +81,7 @@ extension QA {
     }
     @MainActor static func testLibrary() async throws {
         let app = CosetApp.shared
+        try await checkPaperStack()
         let library = ProjectLibrary.shared
         guard let w = app.libraryWindow, let key = readLine(), let keyB = readLine(),
             let example = Bundle.main.url(forResource: "Example", withExtension: nil)
@@ -104,7 +107,7 @@ extension QA {
         b.pendingName = "hilbert"
         b.pendingKey = keyB
         let writer = DirectoryClient(try await DirectoryClient(b).register())
-        let title = "The Shape of Sound"
+        let title = "Cosets and index"
         let body = try String(contentsOf: example.appendingPathComponent("main.tex"), encoding: .utf8)
         let paper = try await library.create(name: title, body: body)
         _ = try await library.create(name: "Symmetries of a finite group")
@@ -156,10 +159,10 @@ extension QA {
         try require(alice.files.count == 5, "Project should include the graphic and bibliography")
         let head = writer.string
         try await Task.sleep(nanoseconds: 1_600_000_000)
-        writer.replace((head as NSString).range(of: "distance between"), with: "gap between")
+        writer.replace((head as NSString).range(of: "a positive integer"), with: "a natural number")
         try await wait("verified preview") {
             alice.result?.previewDuration != nil
-                && (alice.preview?.document?.page(at: 0)?.string ?? "").contains("gap between")
+                && (alice.preview?.document?.page(at: 0)?.string ?? "").contains("a natural number")
         }
         output("PASS  Fast preview at \(alice.result?.previewDuration ?? -1) ms and regular verification")
         let undo = NSMenuItem()
@@ -170,7 +173,7 @@ extension QA {
             writer.history.undo()
         }
         try await wait("preview edit undo") { writer.string == head && alice.unsent == 0 }
-        let loc = (writer.string as NSString).range(of: "Superposition")
+        let loc = (writer.string as NSString).range(of: "Cosets of a subgroup")
         writer.setSelectedRange(loc)
         alice.cursorChanged(loc)
         alice.announce()
@@ -203,10 +206,11 @@ extension QA {
         let before = writer.visibleRect.origin
         let paperOffset = alice.preview?.documentView?.enclosingScrollView?.contentView.bounds.origin.y ?? 0
         let began = Date()
-        guestEditor.replace((guestEditor.string as NSString).range(of: "Shape"), with: "Physics")
+        guestEditor.replace((guestEditor.string as NSString).range(of: "index"), with: "partitions")
         try await wait("PDF with new title") {
             let reader = alice.preview?.document?.page(at: 0)?.string ?? ""
-            return reader.contains("The Physics of Sound") && writer.string == guestEditor.string && bob.unsent == 0
+            return reader.contains("Cosets and partitions") && writer.string == guestEditor.string
+                && bob.unsent == 0
         }
         output("PASS  Local guest edit to primary PDF in \(Int(Date().timeIntervalSince(began)*1000)) ms")
         logPosition(alice, "After remote edit")
@@ -216,42 +220,45 @@ extension QA {
             abs(paperOffset - paperAfter) < 1.5,
             "PDF scroll jumped after remote change: \(paperOffset) -> \(paperAfter)")
         try require(
-            writer.selectedRange().location == loc.location + 2, "Local selection should track edits before it")
+            writer.selectedRange() == (writer.string as NSString).range(of: "Cosets of a subgroup"),
+            "Local selection should track edits before it")
         try require(guestEditor.history.canUndo == true, "Undo history empty")
-        writer.replace((writer.string as NSString).range(of: "Two pure tones"), with: "Two clear tones")
-        try await wait("writer's edit") { guestEditor.string.contains("Two clear tones") }
+        writer.replace((writer.string as NSString).range(of: "the residue classes"), with: "the congruence classes")
+        try await wait("writer's edit") { guestEditor.string.contains("the congruence classes") }
         guestEditor.history.undo()
         try await wait("guest undo") {
-            writer.string.contains("Shape of Sound") && writer.string.contains("Two clear tones")
+            writer.string.contains("Cosets and index") && writer.string.contains("the congruence classes")
         }
         guestEditor.history.redo()
         try await wait("guest redo") {
-            writer.string.contains("Physics of Sound") && writer.string.contains("Two clear tones")
+            writer.string.contains("Cosets and partitions") && writer.string.contains("the congruence classes")
         }
         output("PASS  User-specific undo and redo preserved the other writer’s changes")
-        let baseShape = alice.files.first { $0.path == "sections/analysis.tex" }!
-        try alice.rename(baseShape.id, to: "sections/proof.tex")
-        try await wait("rename") { bob.file(baseShape.id)?.path == "sections/proof.tex" }
+        let counting = alice.files.first { $0.path == "sections/counting.tex" }!
+        try alice.rename(counting.id, to: "sections/proof.tex")
+        try await wait("rename") { bob.file(counting.id)?.path == "sections/proof.tex" }
         try await wait("failed typeset") {
             alice.result?.pdf == nil && alice.result?.problems.isEmpty == false && alice.lastPDF != nil
         }
-        try alice.rename(baseShape.id, to: "sections/analysis.tex")
+        try alice.rename(counting.id, to: "sections/counting.tex")
         try await wait("recovered build") { alice.result?.pdf != nil && !alice.building }
         output("PASS  Shared rename, last good PDF during error and live recovery")
         bob.sharing(["op": "pause"])
         try await wait("pause") { bob.paused }
-        writer.replace((writer.string as NSString).range(of: "clear tones"), with: "high tones")
-        guestEditor.replace((guestEditor.string as NSString).range(of: "room falls"), with: "room grows")
+        writer.replace(
+            (writer.string as NSString).range(of: "congruence classes"), with: "congruence classes of integers")
+        guestEditor.replace((guestEditor.string as NSString).range(of: "same coset"), with: "same left coset")
         try await wait("separate disk writes") {
             alice.unsent == 0 && bob.unsent == 0 && alice.synced && writer.string != guestEditor.string
         }
         try await Task.sleep(nanoseconds: 300_000_000)
         try require(
-            !writer.string.contains("room grows") && !guestEditor.string.contains("high tones"),
+            !writer.string.contains("same left coset")
+                && !guestEditor.string.contains("congruence classes of integers"),
             "Unexpected sync while paused")
         bob.sharing(["op": "resume"])
         try await wait("offline concurrent merge") {
-            writer.string.contains("high tones") && writer.string.contains("room grows")
+            writer.string.contains("congruence classes of integers") && writer.string.contains("same left coset")
                 && writer.string == guestEditor.string && bob.synced
         }
         try await wait("disk convergence") {
@@ -287,6 +294,12 @@ extension QA {
             guestEditor.string == "Prefix. A few words 🌿" && writer.string == guestEditor.string
         }
         output("PASS  Per-tab undo and stable selection through an intervening coauthor edit")
+        guard let stack = alice.preview?.superview as? PaperStack else {
+            throw CosetError("Missing live preview stack")
+        }
+        try require(stack.readySwaps > 0 && stack.fallbackSwaps == 0, "Live PDF swaps bypassed rendering")
+        output("PASS  \(stack.readySwaps) real PDF replacements after visible tiles finished rendering")
+        try await checkVim(alice, bob, writer, guestEditor)
         try alice.remove(scratch)
         try await wait("delete note") { bob.file(scratch) == nil }
         alice.select(alice.masterID)
@@ -300,5 +313,322 @@ extension QA {
             !FileManager.default.fileExists(atPath: alice.typesetter.folder.path),
             "Build cache remained after close")
         output("PASS  Closing immediately flushes the last keystroke and removes temporary build files")
+        try await checkUpgrade(alice, bob, disk)
+    }
+}
+
+extension QA {
+    @MainActor static func checkVim(_ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView)
+        async throws
+    {
+        let settings = VimSettings.shared
+        for file in settings.files { settings.remove(file) }
+        settings.activate(false)
+        let fixture = CosetApp.shared.home.appendingPathComponent("My writing.vim")
+        try """
+        set relativenumber number shiftwidth=4 ignorecase smartcase
+        let mapleader = " "
+        inoremap jk <Esc>
+        nnoremap <leader>j 2j
+        nnoremap Q :w<CR>
+        """
+        .write(to: fixture, atomically: true, encoding: .utf8)
+        defer {
+            settings.activate(false)
+            for file in settings.files { settings.remove(file) }
+        }
+        let menu = NSMenuItem()
+        menu.representedObject = "vim"
+        func send(_ token: String) {
+            let code =
+                ["<Esc>": 53, "<CR>": 36, "<BS>": 51, "<Tab>": 48, "<Left>": 123, "<Right>": 124][token] ?? 0
+            let flags: NSEvent.ModifierFlags = token.hasPrefix("<C-") ? .control : []
+            let ch = flags.contains(.control) ? String(token.dropFirst(3).first!) : token
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: writer.window?.windowNumber ?? 0, context: nil, characters: ch,
+                charactersIgnoringModifiers: ch, isARepeat: false, keyCode: UInt16(code))!
+            writer.keyDown(with: event)
+        }
+        func press(_ input: String) {
+            for key in VimConfig.tokens(input, leader: " ")! { send(key) }
+        }
+        func sel() -> String { (writer.string as NSString).substring(with: writer.selectedRange()) }
+        func check(_ actual: String, _ expected: String, _ step: String) throws {
+            try require(
+                actual == expected,
+                "Vim \(step) got \(String(reflecting:actual)) expected \(String(reflecting:expected))")
+        }
+        func content(_ value: String) {
+            writer.replace(
+                NSRange(location: 0, length: writer.string.utf16.count), with: value,
+                select: NSRange(location: 0, length: 0))
+        }
+        content("alpha beta gamma\nβγ 🌿\n\\emph{third line}\n")
+        try await wait("Vim scratch sync") { guest.string == writer.string && alice.unsent == 0 }
+        settings.add([fixture])
+        CosetApp.shared.menuAction(menu)
+        try require(
+            settings.enabled && writer.vim.enabled && guest.vim.enabled, "Vim activation did not reach both windows"
+        )
+        try require(settings.issues.isEmpty && writer.vim.options.relativeNumber, "Local vimrc not applied")
+        press("wviw")
+        try check(sel(), "beta", "visual inner word")
+        try await wait("Vim highlighted word") { guest.remoteSelections.first?.1 == writer.selectedRange() }
+        press("<Esc>0wciw")
+        try require(writer.vim.mode == .insert, "ciw did not switch mode")
+        press("new")
+        try await Task.sleep(nanoseconds: 90_000_000)
+        press("erjk")
+        try require(writer.vim.mode == .normal, "jk mapping did not finish insertion")
+        try check(writer.string, "alpha newer gamma\nβγ 🌿\n\\emph{third line}\n", "ciw")
+        try await wait("Vim change") { guest.string == writer.string && alice.unsent == 0 }
+        guest.replace(NSRange(location: 0, length: 0), with: "Prefix. ")
+        try await wait("Coauthor intervened") { writer.string.hasPrefix("Prefix. ") }
+        press("u")
+        try check(
+            writer.string, "Prefix. alpha beta gamma\nβγ 🌿\n\\emph{third line}\n",
+            "grouped undo after coauthor edit")
+        press("<C-r>")
+        try check(writer.string, "Prefix. alpha newer gamma\nβγ 🌿\n\\emph{third line}\n", "redo")
+        press("gg0<Space>j")
+        try require(
+            writer.selectedRange().location == (writer.string as NSString).range(of: "\\emph").location,
+            "Custom config motion")
+        press("f{lci{last<Esc>")
+        try require(writer.string.contains("\\emph{last}"), "Change inside TeX braces")
+        press("gg/NEWER<CR>")
+        try require(writer.selectedRange().location == 0, "smartcase search")
+        press("gg/newer<CR>")
+        try require(
+            writer.selectedRange().location == (writer.string as NSString).range(of: "newer").location, "Search")
+        press("Q")
+        try await wait("Vim :w") { !alice.dirty && guest.string == writer.string }
+        output("PASS  Vim selection, ciw, Insert mapping, per-writer grouped undo and redo with a live coauthor")
+
+        content("one two three\nfour\nfive\n")
+        press("2wciwX<Esc>0.")
+        try check(writer.string, "X two X\nfour\nfive\n", "dot repeat")
+        press("gg0yyGp")
+        try check(writer.string, "X two X\nfour\nfive\nX two X\n", "linewise paste")
+        press("gg2dd")
+        try check(writer.string, "five\nX two X\n", "counted delete")
+        press("VjgU")
+        try check(writer.string, "FIVE\nX TWO X\n", "visual line uppercase")
+        press("gg0dw")
+        try check(writer.string, "\nX TWO X\n", "delete word at boundary")
+        content("alpha beta gamma")
+        press("2dW")
+        try check(writer.string, "gamma", "multiple WORDs")
+        press("Iabc<Esc>A!<Esc>")
+        try check(writer.string, "abcgamma!", "I and A")
+        press("oNew<Esc>Oold<Esc>")
+        try check(writer.string, "abcgamma!\nold\nNew", "open lines")
+        press("ggVj>")
+        try check(writer.string, "    abcgamma!\n    old\nNew", "visual indentation")
+        press("gggcc")
+        try require(writer.string.hasPrefix("    % abcgamma!"), "LaTeX comment")
+        press("gggcc")
+        try require(writer.string.hasPrefix("    abcgamma!"), "LaTeX uncomment")
+        content("👨‍👨‍👧‍👧 β e\u{301}nd")
+        press("x")
+        try check(writer.string, " β e\u{301}nd", "one composed character")
+        press("wve")
+        try require(!sel().isEmpty && sel().hasPrefix("β"), "Visual Greek word")
+        press("<Esc>gg0ij")
+        try await Task.sleep(nanoseconds: 830_000_000)
+        try require(writer.string.hasPrefix("j "), "Incomplete insert mapping lost first letter")
+        press("<Esc>")
+        settings.set(settings.files[0], enabled: false)
+        try require(
+            !writer.vim.options.relativeNumber && writer.vim.options.shiftWidth == 2,
+            "File disable did not restore built-in settings")
+        press("gg0ijk<Esc>")
+        try require(writer.string.hasPrefix("jkj "), "Disabled mapping still intercepted typing")
+        settings.set(settings.files[0], enabled: true)
+        output(
+            "PASS  Vim counts, paste, text objects, search, Unicode, dot repeat, indentation, comments and mapping timeouts"
+        )
+        if let window = alice.window {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            capture(window, "VimEditor")
+        }
+        let panel = NSWindow(contentViewController: NSHostingController(rootView: VimConfigurationSheet()))
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.orderBack(nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        capture(panel, "VimConfig")
+        panel.orderOut(nil)
+        let id = writer.fileID
+        press("Ai")
+        alice.select(alice.masterID)
+        try require(writer.vim.mode == .normal, "Vim insert leaked across files")
+        alice.select(id)
+        press("gg0i")
+        CosetApp.shared.menuAction(menu)
+        try require(!writer.vim.enabled && !guest.vim.enabled, "Disabled Vim stayed active")
+        let before = writer.string
+        press("h")
+        try check(writer.string, "h" + before, "ordinary typing after disable")
+        try await wait("Vim scratch on both Macs") {
+            guest.string == writer.string && alice.unsent == 0 && !bob.dirty
+        }
+        try require(
+            !alice.files.contains(where: { $0.path.hasSuffix(".vim") }),
+            "Personal configuration entered the project")
+        output("PASS  Vim file switches, personal config isolation and non-modal typing when disabled")
+    }
+}
+
+extension QA {
+    @MainActor static func checkPaperStack() async throws {
+        var timing = BuildTiming()
+        try require(timing.delay(remote: true, now: 0) == 0.62, "Remote build started too quickly")
+        try require(timing.delay(remote: true, now: 1.9)! < 0.11, "Remote build starved")
+        try require(timing.delay(remote: false, now: 1.92) == 0, "Local edit delayed behind a coauthor")
+        try require(timing.delay(remote: true, now: 1.95) == nil, "Incoming edit canceled local timer")
+        timing = BuildTiming()
+        try require(timing.delay(remote: false, now: 1) == 0.095, "Local preview latency changed")
+        var coverage = PaperTiles()
+        let id = ObjectIdentifier(NSApp!)
+        let region = CGRect(x: 0, y: 0, width: 400, height: 400)
+        coverage.add(id, CGRect(x: 0, y: 0, width: 200, height: 400))
+        coverage.add(id, CGRect(x: 200, y: 200, width: 200, height: 200))
+        try require(!coverage.covers(id, region), "Missing tile went unnoticed")
+        coverage.add(id, CGRect(x: 200, y: 0, width: 200, height: 200))
+        try require(coverage.covers(id, region), "Complete tiling was rejected")
+        func paper(_ step: Int) -> Data {
+            var box = CGRect(x: 0, y: 0, width: 560, height: 760)
+            let data = NSMutableData()
+            let context = CGContext(consumer: CGDataConsumer(data: data)!, mediaBox: &box, nil)!
+            for page in 0..<4 {
+                context.beginPDFPage(nil)
+                for i in 1...31 {
+                    context.fill(CGRect(x: 40, y: i * 23, width: 430 + (page + i + step) % 45, height: 7))
+                }
+                context.endPDFPage()
+            }
+            context.closePDF()
+            return data as Data
+        }
+        let project = Project(root: CosetApp.shared.home.appendingPathComponent("Preview checks"))
+        let view = PaperStack(project: project)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 505), styleMask: [.borderless], backing: .buffered,
+            defer: false)
+        window.contentView = view
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        let one = paper(1)
+        let two = paper(2)
+        let three = paper(3)
+        let four = paper(4)
+        view.update(one)
+        let first = view.front
+        try await wait("initial PDF layout") { first.document?.pageCount == 4 && !first.visiblePages.isEmpty }
+        first.magnify(1.7)
+        first.align(
+            to: .init(origin: CGPoint(x: 38, y: 630), size: first.bounds.size, scale: first.scaleFactor, fit: false)
+        )
+        view.update(two)
+        try require(
+            view.front === first && view.staging != nil && first.document != nil,
+            "PDF cleared while waiting for tiles")
+        first.align(
+            to: .init(origin: CGPoint(x: 55, y: 765), size: first.bounds.size, scale: first.scaleFactor, fit: false)
+        )
+        let reading = first.reading
+        view.update(three)
+        view.update(four)
+        try await wait("coalesced PDF replacements", timeout: 7) {
+            view.front.displayed == four && view.staging == nil
+        }
+        let final = view.front.reading
+        try require(
+            abs(reading.origin.x - final.origin.x) < 1 && abs(reading.origin.y - final.origin.y) < 1
+                && abs(reading.scale - final.scale) < 0.001 && !final.fit,
+            "Lost scroll or zoom during PDF replacement")
+        try require(
+            view.readySwaps == 2 && view.fallbackSwaps == 0,
+            "Unready PDF swaps, drawn \(view.readySwaps) fallback \(view.fallbackSwaps)")
+        view.update(four)
+        try require(view.staging == nil, "Same PDF was reloaded")
+        view.update(two)
+        view.update(nil)
+        try require(view.front.document == nil && view.staging == nil, "Master reset retained stale pages")
+        output("PASS  PDF tile coverage, double buffering, zoom, mid-build scrolling and burst coalescing")
+    }
+}
+
+extension QA {
+    /// Model a 0.2 installation that has stopped between journaling a native
+    /// edit and receiving its acknowledgement. The other writer stays online.
+    @MainActor static func checkUpgrade(_ closed: Project, _ peer: Project, _ base: String) async throws {
+        let id = closed.masterID
+        let paper = closed.root.appendingPathComponent("main.tex")
+        let peerPaper = peer.root.appendingPathComponent("main.tex")
+        guard let state = closed.state, let writer = peer.editor else {
+            throw CosetError("Missing upgrade fixture")
+        }
+        let journal = state.appendingPathComponent("Outbox")
+        peer.select(id)
+        try await wait("coauthor receives the final edit") { writer.string == base && peer.synced }
+        func stopHelper() async throws {
+            let proc = Process()
+            proc.executableURL = ServiceClient.tool
+            proc.arguments = ["stop", closed.root.path]
+            proc.standardOutput = FileHandle.nullDevice
+            try proc.run()
+            try await wait("folder service stopped") { !proc.isRunning }
+            try require(proc.terminationStatus == 0, "Could not stop the disposable test service")
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        try await stopHelper()
+        let early = "% local change\n"
+        let later = "% later proof by second writer\n"
+        let outside = base.replacingOccurrences(of: "% saved before quitting", with: "% external save")
+        try require(outside != base, "Expected a distinct external save")
+        try outside.write(to: paper, atomically: true, encoding: .utf8)
+        let insert = (base as NSString).range(of: "\\begin{document}").location
+        try require(insert != NSNotFound, "Missing document")
+        var saved = [(String, URL)]()
+        var at = insert
+        for part in ["% local ", "change\n"] {
+            let change = try closed.replica.call(["op": "edit", "id": id, "start": at, "delete": 0, "text": part])
+            let url = journal.appendingPathComponent(change.str("token") + ".pending")
+            saved.append((change.str("data"), url))
+            at += part.utf16.count
+        }
+        for (text, url) in saved.reversed() { try text.write(to: url, atomically: true, encoding: .utf8) }
+        writer.replace(NSRange(location: base.utf16.count, length: 0), with: later)
+        try await wait("other writer edits a later section") { peer.synced && writer.string == base + later }
+        let expected =
+            outside.replacingOccurrences(of: "\\begin{document}", with: early + "\\begin{document}") + later
+        for pass in 1...2 {
+            let reopened = Project(root: closed.root, remote: closed.remote)
+            reopened.live = false
+            reopened.start()
+            try await wait("queued changes and concurrent disk edits after upgrade", timeout: 20) {
+                guard reopened.synced, reopened.sources[id] == expected, peer.synced,
+                    writer.string == expected,
+                    saved.allSatisfy({ !FileManager.default.fileExists(atPath: $0.1.path) })
+                else { return false }
+                return (try? String(contentsOf: paper, encoding: .utf8)) == expected
+                    && (try? String(contentsOf: peerPaper, encoding: .utf8)) == expected
+            }
+            try require(reopened.issue.isEmpty && reopened.syncError.isEmpty, "Unexpected issue during recovery")
+            await withCheckedContinuation { c in reopened.close { c.resume() } }
+            if pass == 1 {
+                try await stopHelper()
+                // If a quit cut off the ACK, resending the journal is idempotent.
+                for (text, url) in saved { try text.write(to: url, atomically: true, encoding: .utf8) }
+            }
+        }
+        output(
+            "PASS  Upgrade preserves a second writer, an external save and two pending edits across two launches")
     }
 }

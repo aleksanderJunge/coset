@@ -112,7 +112,7 @@ struct Agent {
 }
 impl Agent {
     fn status(&self) -> Value {
-        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(),
+        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(),"diskVersion":2,
                "disk":if self.alert.is_some(){"attention"}else if self.disk_pending.is_some(){"writing"}else{"saved"},
                "error":self.alert,"warnings":self.folder.warnings,"rules":self.folder.rules(),"seq":self.folder.store.latest().unwrap_or(-1)})
     }
@@ -168,11 +168,15 @@ impl Agent {
     fn scan(&mut self) -> Result<()> {
         self.last_disk = Instant::now();
         self.disk_pending = None;
-        let old = self.folder.doc.version();
+        let mut seq = self.folder.store.latest()?;
         let result = self.folder.reconcile();
-        let delta = self.folder.doc.delta(&old)?;
-        if !delta.is_empty() {
-            self.publish(&delta, None)
+        // This is the single writer. Forward exactly the changes already
+        // journaled by this scan, even if a later file failed to import.
+        while let Some(record) = self.folder.store.next(seq, "")? {
+            seq = record.seq;
+            if record.kind == CHANGE {
+                self.publish(&record.bytes, None);
+            }
         }
         self.alert = result.as_ref().err().map(|e| format!("{e:#}"));
         let latest = self.folder.store.latest()?;

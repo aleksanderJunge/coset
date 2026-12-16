@@ -169,6 +169,7 @@ struct SettingsSheet: View {
                 .onChange(of: p.lineNumbers) { _, v in p.defaults.set(v, forKey: "editor.lines") }
             Toggle("Wrap long lines", isOn: $p.softWrap)
                 .onChange(of: p.softWrap) { _, v in p.defaults.set(v, forKey: "editor.wrap") }
+            VimControls()
             Rule()
             Subheading("Typesetting")
             if p.master != nil {

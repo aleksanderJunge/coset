@@ -8,6 +8,7 @@ struct Guide: View {
         case files = "Local files"
         case latex = "Preview"
         case git = "Git"
+        case vim = "Vim mode"
         case keys = "Shortcuts"
         case about = "About Coset"
         var icon: String {
@@ -17,6 +18,7 @@ struct Guide: View {
             case .files: return "folder"
             case .latex: return "doc.richtext"
             case .git: return "arrow.triangle.branch"
+            case .vim: return "keyboard"
             case .keys: return "command"
             case .about: return "info.circle"
             }
@@ -108,7 +110,7 @@ struct Guide: View {
         case .files:
             block(
                 "Edit with other tools",
-                "Coset watches supported sources and figures. It applies outside edits to the version last written to disk, then merges concurrent changes. Wait for the save indicator before switching tools."
+                "Coset merges outside edits with concurrent changes using the last version it wrote to disk. When another editor warns that a file has changed, compare or reload it before saving. Saving a stale buffer can undo newer edits."
             )
             block(
                 "Choose what to include",
@@ -155,6 +157,23 @@ struct Guide: View {
             block(
                 "Know what travels",
                 "The live session transfers supported working files. The .git directory, credentials, branches and commit history stay on your Mac unless you explicitly use Git to share them."
+            )
+        case .vim:
+            block(
+                "Start writing",
+                "Choose Edit → Vim Mode. Press i to type and Escape to return to Normal mode. Use v for a selection or V for whole lines. The status bar shows your mode and pending keys."
+            )
+            block(
+                "Edit a proof",
+                "Use ciw to replace a word or ci{ to change the contents of braces. Type / followed by text and Return to search. Press n or N to move through matches. Use u to undo your own edits and Control-R to redo."
+            )
+            block(
+                "Save and typeset",
+                "Coset keeps saving automatically. Type :w to save now, :build to typeset from scratch or :q to close the paper."
+            )
+            block(
+                "Use your own mappings",
+                "In Settings → Configure Vim, add a file or create ~/.config/coset/vimrc. Each file has its own switch. Try set relativenumber or inoremap jk <Esc>. Click Reload after editing elsewhere. Coset reads supported settings and key mappings and skips Vimscript and plugins."
             )
         case .keys:
             Grid(alignment: .leading, horizontalSpacing: 35, verticalSpacing: 11) {

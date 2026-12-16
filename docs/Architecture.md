@@ -54,6 +54,14 @@ The server sees usernames, public keys, project names, membership, invitations a
 
 The service has no independent security audit. Use trusted coauthors, keep backups, and inspect projects before running external tools. A lost Mac Keychain cannot be recovered through a new activation key. The preview has no account recovery or automatic history pruning.
 
+## Recovery across Mac updates
+
+The editor keeps each unacknowledged change in a private per-folder `Outbox` under Application Support. The filename records the digest of the decoded change. On reconnect the editor validates its journal, applies the entries locally and retries them. SQLite deduplicates by kind and digest. An acknowledged edit can safely be received again after a crash.
+
+A disk save is relative to the heads that produced the last projected bytes. Imports use a fresh Automerge actor on a fork. For an older projection, the fork is isolated to those heads while computing the edit. The exported delta excludes all changes already held by the service, including concurrent changes hidden by isolation. The service forwards the journaled bytes to its attached editors. An external program that overwrites a newer version from an older buffer can still undo new work. Compare or reload first.
+
+Version 0.3 retains the previous local database and network protocol. If a 0.2 background service is still running, the new editor requests a graceful local shutdown once and reconnects before sending its journal.
+
 ## Mac releases
 
 The [build script](../scripts/build.sh) produces separate local, test and distribution bundles. The public release uses Sparkle, with the public Ed25519 key pinned in [Info.plist](../mac/Info.plist). The matching signing key belongs in the publisher’s login Keychain under `studio.coset.editor`. A fork needs its own key, bundle ID, feed URL and repository. Never include a private key in a bundle or commit.

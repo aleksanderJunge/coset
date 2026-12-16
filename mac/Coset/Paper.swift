@@ -4,7 +4,57 @@ import SwiftUI
 
 final class PaperView: PDFView {
     weak var project: Project?
-    var displayed: Data?
+    private(set) var displayed: Data?
+    struct Reading: Equatable {
+        let origin: CGPoint
+        let size: CGSize
+        let scale: CGFloat
+        let fit: Bool
+    }
+    var reading: Reading {
+        Reading(
+            origin: documentView?.enclosingScrollView?.contentView.bounds.origin ?? .zero,
+            size: bounds.size, scale: scaleFactor, fit: fitWidth)
+    }
+    var tileDrawn: ((ObjectIdentifier, CGRect, CGFloat) -> Void)?
+    // PDFKit draws page tiles concurrently. Only pass immutable geometry and
+    // identity to the main queue. A draw at the old scale isn't a ready tile.
+    override func draw(_ page: PDFPage, to context: CGContext) {
+        let area = context.boundingBoxOfClipPath
+        let scale = hypot(context.ctm.a, context.ctm.b)
+        let id = ObjectIdentifier(page)
+        // A canceled PDF can still have outstanding tiles on PDFKit's queue.
+        guard let owner = page.document else { return }
+        withExtendedLifetime(owner) { super.draw(page, to: context) }
+        DispatchQueue.main.async { [weak self] in self?.tileDrawn?(id, area, scale) }
+    }
+    func align(to position: Reading) {
+        applying = true
+        fitWidth = position.fit
+        if fitWidth { fit() } else if abs(scaleFactor - position.scale) > 0.0001 { scaleFactor = position.scale }
+        layoutDocumentView()
+        restore(position.origin)
+        applying = false
+        report()
+    }
+    func copySelection(from old: PaperView) {
+        guard let source = old.document, let selected = old.currentSelection, let document,
+            !selected.pages.isEmpty
+        else { return }
+        let restored = PDFSelection(document: document)
+        for previous in selected.pages {
+            let index = source.index(for: previous)
+            guard index < document.pageCount, let page = document.page(at: index) else { return }
+            for i in 0..<selected.numberOfTextRanges(on: previous) {
+                let range = selected.range(at: i, on: previous)
+                guard range.location != NSNotFound, NSMaxRange(range) <= page.numberOfCharacters,
+                    let part = page.selection(for: range)
+                else { return }
+                restored.add(part)
+            }
+        }
+        if restored.string == selected.string { currentSelection = restored }
+    }
     private var fitWidth = true
     private var lastWidth: CGFloat = 0
     private var applying = false
@@ -61,7 +111,7 @@ final class PaperView: PDFView {
         fitWidth = false
         super.magnify(with: event)
     }
-    func replace(_ data: Data?) {
+    func replace(_ data: Data?, at position: Reading? = nil) {
         guard data != displayed else { return }
         guard let data, let doc = PDFDocument(data: data), doc.pageCount > 0 else {
             if data == nil {
@@ -71,24 +121,19 @@ final class PaperView: PDFView {
             }
             return
         }
-        let offset = documentView?.enclosingScrollView?.contentView.bounds.origin
-        let oldScale = scaleFactor
-        let hadPage = document != nil
+        let previous = position ?? (document == nil ? nil : reading)
         applying = true
         displayed = data
         document = doc
-        if fitWidth { fit() } else { scaleFactor = oldScale }
-        layoutDocumentView()
-        let dest = hadPage ? (offset ?? .zero) : .zero
-        restore(dest)
-        // PDFKit completes layout on a later pass. Pin the reading position
-        // through that pass rather than letting it center a new document.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.document === doc else { return }
-            self.restore(dest)
+        if let previous {
+            align(to: previous)
+        } else {
+            fit()
+            layoutDocumentView()
+            restore(.zero)
+            applying = false
+            report()
         }
-        applying = false
-        report()
     }
     private func restore(_ point: CGPoint) {
         guard let scroll = documentView?.enclosingScrollView else { return }
@@ -99,12 +144,13 @@ final class PaperView: PDFView {
         scroll.reflectScrolledClipView(clip)
     }
     @objc private func changed(_ n: Notification) { report() }
-    private func report() {
+    func report() {
         guard !applying, !pendingUpdate, project != nil else { return }
         pendingUpdate = true
         DispatchQueue.main.async { [weak self] in
-            guard let self, let p = self.project else { return }
+            guard let self else { return }
             self.pendingUpdate = false
+            guard let p = self.project, p.preview === self else { return }
             let count = self.document?.pageCount ?? 0
             let n = self.currentPage.flatMap { self.document?.index(for: $0) } ?? 0
             let z = Int((self.scaleFactor * 100).rounded())
@@ -143,13 +189,8 @@ final class PaperView: PDFView {
 
 struct PaperPreview: NSViewRepresentable {
     @ObservedObject var project: Project
-    func makeNSView(context: Context) -> PaperView {
-        let view = PaperView()
-        view.configure(project)
-        project.preview = view
-        return view
-    }
-    func updateNSView(_ view: PaperView, context: Context) { view.replace(project.lastPDF) }
+    func makeNSView(context: Context) -> PaperStack { PaperStack(project: project) }
+    func updateNSView(_ view: PaperStack, context: Context) { view.update(project.lastPDF) }
 }
 
 struct AssetViewer: NSViewRepresentable {

@@ -140,10 +140,48 @@ impl Replica {
     pub fn missing_dependencies(&mut self) -> bool {
         !self.doc.get_missing_deps(&[]).is_empty()
     }
-    pub fn fork(&mut self, heads: &Version) -> Result<Self> {
-        Ok(Self {
-            doc: self.doc.fork_at(&Self::hashes(heads)?)?,
-        })
+    pub fn fork(&mut self) -> Self {
+        Self {
+            doc: self.doc.fork(),
+        }
+    }
+    /// Edit exactly the version last written to an external tool. The return
+    /// values describe its new disk base and the changes to import, respectively.
+    pub fn edit_at(
+        &mut self,
+        base: &Version,
+        edit: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<(Version, Vec<u8>)> {
+        let current = self.version();
+        let mut branch = self.fork();
+        // Keep a failing import confined to this disposable branch. The
+        // live replica, incoming changes and editor journal stay available.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            if *base != current {
+                let heads = Self::hashes(base)?;
+                ensure!(
+                    heads
+                        .iter()
+                        .all(|h| branch.doc.get_change_meta_by_hash(h).is_some()),
+                    "The saved file version is missing from local history"
+                );
+                // fork_at reconstructs old changes and can panic with MissingOps
+                // on long edited text. Isolation keeps reads and writes at the
+                // disk version without re-encoding the project's entire history.
+                branch.doc.isolate(&heads);
+            }
+            edit(&mut branch)?;
+            let version = branch.version();
+            // save_after sees the whole graph, including concurrent edits hidden
+            // by isolate. Exclude everything we already held before this import.
+            let bytes = if version == *base {
+                Vec::new()
+            } else {
+                branch.delta(&current)?
+            };
+            Ok((version, bytes))
+        }))
+        .map_err(|_| anyhow!("The external save could not be merged. Its file is still on disk."))?
     }
     pub fn merge(&mut self, other: &mut Replica) -> Result<()> {
         self.doc.merge(&mut other.doc)?;

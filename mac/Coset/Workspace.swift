@@ -274,12 +274,13 @@ struct BottomBar: View {
                     Text(p.saveLabel).lineLimit(1)
                 }
             }
-            .buttonStyle(.plain).help("Sync status and sharing")
+            .buttonStyle(.plain).help(p.syncError.isEmpty ? "Sync status and sharing" : p.syncError)
             .frame(width: p.sidebar ? width - 27 : nil, alignment: .leading)
             if p.active?.isSource == true {
-                Text("Ln \(p.line), Col \(p.column)").monospacedDigit()
+                VimBadge(status: p.vimStatus)
+                Text("Ln \(p.line), Col \(p.column)").monospacedDigit().lineLimit(1)
                 Rule(vertical: true).frame(height: 12)
-                Text("\(p.words) words").monospacedDigit()
+                Text("\(p.words) words").monospacedDigit().lineLimit(1)
             }
             Spacer()
             if !p.warnings.isEmpty {

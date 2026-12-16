@@ -138,7 +138,8 @@ struct DirectoryClient {
         let title = name.map { replacements[$0] ?? String($0) }.joined()
         return #"""
             \documentclass[11pt]{article}
-            \usepackage{amsmath,graphicx}
+            \usepackage{amsmath,amssymb,amsthm,graphicx}
+            \newtheorem{proposition}{Proposition}
 
             \title{\#(title)}
             \author{}
@@ -147,9 +148,26 @@ struct DirectoryClient {
             \begin{document}
             \maketitle
 
-            \section{Introduction}
+            \section{Cosets of a subgroup}
 
-            Write your first paragraph here.
+            Let $H$ be a subgroup of a group $G$. For each $a\in G$,
+            the \emph{left coset} of $H$ represented by $a$ is the set
+            \[
+                aH=\{ah\mid h\in H\}.
+            \]
+            For example, the cosets of $3\mathbb Z$ in the additive
+            group $\mathbb Z$ are the three residue classes modulo $3$.
+
+            \begin{proposition}
+            The distinct left cosets of $H$ form a partition of $G$.
+            \end{proposition}
+
+            \begin{proof}
+            Since $e\in H$, every $a\in G$ lies in $aH$. Suppose
+            $x\in aH\cap bH$. Write $x=ah$ with $h\in H$. Then
+            $xH=a(hH)=aH$, since multiplication by $h$ permutes $H$.
+            Similarly $xH=bH$, and hence $aH=bH$.
+            \end{proof}
 
             \end{document}
 

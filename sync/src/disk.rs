@@ -362,25 +362,29 @@ impl Workspace {
         Ok(data)
     }
     fn absorb(&mut self, id: &str, base: &Base, seen: Option<&Seen>) -> Result<()> {
-        let mut external = self.doc.fork(&base.version)?;
-        match seen {
-            Some(s) => {
-                ensure!(s.asset == base.asset, "File type changed: {}", s.path);
-                if s.path != base.path {
-                    external.rename(id, &s.path)?;
-                }
-                if s.hash != base.hash {
-                    let data = self.read_seen(s)?;
-                    if s.asset {
-                        external.update_asset(id, &s.hash)?
-                    } else {
-                        external.update(id, std::str::from_utf8(&data)?)?
-                    }
+        if let Some(s) = seen {
+            ensure!(s.asset == base.asset, "File type changed: {}", s.path);
+        }
+        let data = seen
+            .filter(|s| s.hash != base.hash)
+            .map(|s| self.read_seen(s))
+            .transpose()?;
+        let (version, bytes) = self.doc.edit_at(&base.version, |external| {
+            let Some(s) = seen else {
+                return external.remove(id);
+            };
+            if s.path != base.path {
+                external.rename(id, &s.path)?;
+            }
+            if let Some(data) = data {
+                if s.asset {
+                    external.update_asset(id, &s.hash)?
+                } else {
+                    external.update(id, std::str::from_utf8(&data)?)?
                 }
             }
-            None => external.remove(id)?,
-        }
-        let bytes = external.delta(&base.version)?;
+            Ok(())
+        })?;
         if !bytes.is_empty() {
             self.receive(CHANGE, &bytes, None)?;
         }
@@ -390,7 +394,7 @@ impl Workspace {
                 Base {
                     path: s.path.clone(),
                     hash: s.hash.clone(),
-                    version: external.version(),
+                    version,
                     stamp: Some(s.stamp.clone()),
                     asset: s.asset,
                 },
@@ -442,7 +446,8 @@ impl Workspace {
                 .as_ref()
                 .is_none_or(|s| s.hash != base.hash || s.path != base.path)
             {
-                self.absorb(&id, &base, observed.as_ref())?;
+                self.absorb(&id, &base, observed.as_ref())
+                    .with_context(|| format!("Could not import {}", base.path))?;
             } else if let Some(s) = observed {
                 self.projected.get_mut(&id).unwrap().stamp = Some(s.stamp);
             }
@@ -450,8 +455,7 @@ impl Workspace {
         if seen.is_empty() {
             return Ok(());
         }
-        let current = self.doc.version();
-        let mut changes = self.doc.fork(&current)?;
+        let mut changes = self.doc.fork();
         let version = changes.version();
         let existing: HashMap<_, _> = changes
             .entries()?

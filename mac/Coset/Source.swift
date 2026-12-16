@@ -42,7 +42,10 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     private var cachedSize: Double = 0
     private var numbered = true
     private var wrapping = true
-    private var starts = [0]
+    private(set) var starts = [0]
+    private var relativeNumbers = false
+    private var tabWidth = 4
+    private(set) lazy var vim = VimSession(self)
     private var decorationTimer: DispatchWorkItem?
     var remoteSelections: [(Peer, NSRange)] = [] { didSet { needsDisplay = true } }
     // Never return this private history as NSTextView.undoManager. AppKit's
@@ -87,6 +90,8 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         layout.addTextContainer(container)
         let v = SourceView(frame: NSRect(x: 0, y: 0, width: 600, height: 600), textContainer: container)
         v.project = project
+        NotificationCenter.default.addObserver(
+            v, selector: #selector(vimSettingsChanged), name: VimSettings.changed, object: nil)
         v.minSize = NSSize(width: 0, height: 0)
         v.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         v.isVerticallyResizable = true
@@ -128,14 +133,26 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         }
         return scroll
     }
+    @objc private func vimSettingsChanged() {
+        vim.configure()
+        configure()
+        needsDisplay = true
+    }
     func configure() {
         guard let project else { return }
-        if cachedSize == project.fontSize && numbered == project.lineNumbers && wrapping == project.softWrap {
+        let options = VimSettings.shared.enabled ? vim.options : VimOptions()
+        let lines = options.number ?? project.lineNumbers
+        let wrap = options.wrap ?? project.softWrap
+        if cachedSize == project.fontSize && numbered == lines && wrapping == wrap
+            && relativeNumbers == options.relativeNumber && tabWidth == options.tabStop
+        {
             return
         }
         cachedSize = project.fontSize
-        numbered = project.lineNumbers
-        wrapping = project.softWrap
+        numbered = lines
+        relativeNumbers = options.relativeNumber
+        tabWidth = options.tabStop
+        wrapping = wrap
         applying = true
         codeFont = NSFont.monospacedSystemFont(ofSize: cachedSize, weight: .regular)
         let lineHeight = ceil(cachedSize * 1.57)
@@ -143,11 +160,12 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         paragraph.minimumLineHeight = lineHeight
         paragraph.maximumLineHeight = lineHeight
         paragraph.tabStops = []
-        paragraph.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: codeFont]).width
+        paragraph.defaultTabInterval =
+            (String(repeating: " ", count: tabWidth) as NSString).size(withAttributes: [.font: codeFont]).width
         paragraph.lineBreakMode = wrapping ? .byWordWrapping : .byClipping
         paragraph.headIndent = ceil(cachedSize * 1.2)
         defaultParagraphStyle = paragraph
-        textContainerInset = NSSize(width: numbered ? 48 : 20, height: 17)
+        textContainerInset = NSSize(width: numbered || relativeNumbers ? 48 : 20, height: 17)
         if let c = textContainer {
             c.widthTracksTextView = wrapping
             if !wrapping {
@@ -176,6 +194,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     func display(id: String, text: String, selection: NSRange?) {
         let switched = fileID != id
         if !switched && modelText.utf8.elementsEqual(text.utf8) { return }
+        if switched && VimSettings.shared.enabled { vim.reset() }
         let origin = enclosingScrollView?.contentView.bounds.origin ?? visibleRect.origin
         applying = true
         fileID = id
@@ -199,6 +218,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         let target = switched ? (project?.scrollPositions[id] ?? .zero) : origin
         restore(target)
         applying = false
+        if vim.enabled { vim.selectionChanged(remote: !switched) }
         if let project {
             DispatchQueue.main.async { [weak self, weak project] in
                 guard let self, project?.activeID == id else { return }
@@ -244,6 +264,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         announcedEdit = nil
         guard r.length != 0 || !s.isEmpty else { return }
         let removed = old.substring(with: r)
+        if vim.enabled { vim.didEdit(range: r, replacement: s) }
         modelText = text
         project.typed(range: r, replacement: s, fullText: text)
         rememberUndo(start: r.location, inserted: s, removed: removed)
@@ -278,6 +299,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     }
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !applying, let project, project.activeID == fileID else { return }
+        if vim.enabled { vim.selectionChanged() }
         project.cursorChanged(selectedRange())
         needsDisplay = true
     }
@@ -286,6 +308,10 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             return
         }
         let id = fileID
+        let history = self.history
+        let single = history.groupingLevel == 0 && !history.isUndoing && !history.isRedoing
+        if single { history.beginUndoGrouping() }
+        defer { if single { history.endUndoGrouping() } }
         history.registerUndo(withTarget: project) { p in
             guard let v = p.editor, id == v.fileID, let pos = p.replica.resolve(id, mark)?.location else { return }
             let current = v.string as NSString
@@ -329,6 +355,15 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             .joined(separator: "\n")
         replace(r, with: out, select: NSRange(location: r.location, length: (out as NSString).length))
     }
+    override func keyDown(with event: NSEvent) {
+        if vim.handle(event) { return }
+        super.keyDown(with: event)
+    }
+    override func resignFirstResponder() -> Bool {
+        if vim.enabled { vim.leaveFocus() }
+        return super.resignFirstResponder()
+    }
+    private var indentUnit: String { vim.enabled ? vim.options.indent : "  " }
     override func insertNewline(_ sender: Any?) {
         guard isEditable else { return }
         let text = string as NSString
@@ -337,11 +372,13 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         let prior = text.substring(with: NSRange(location: start, length: sel.location - start))
         var space = String(prior.prefix(while: { $0 == " " || $0 == "\t" }))
         if prior.trimmingCharacters(in: .whitespaces).hasPrefix("\\begin{") && !prior.contains("{document}") {
-            space += "  "
+            space += indentUnit
         }
-        replace(sel, with: "\n" + space)
+        if vim.enabled && !vim.options.autoIndent { space = "" }
+        let separator = vim.enabled ? VimText(text: text, starts: starts).newline : "\n"
+        replace(sel, with: separator + space)
     }
-    override func insertTab(_ sender: Any?) { replace(selectedRange(), with: "  ") }
+    override func insertTab(_ sender: Any?) { replace(selectedRange(), with: indentUnit) }
     override func completions(
         forPartialWordRange charRange: NSRange, indexOfSelectedItem index: UnsafeMutablePointer<Int>?
     ) -> [String] {
@@ -352,6 +389,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         return list.filter { $0.hasPrefix(partial) && $0 != partial }
     }
     override func mouseDown(with event: NSEvent) {
+        if vim.enabled { vim.flushMapping() }
         if event.modifierFlags.contains(.command) {
             let hit = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
             if hit != NSNotFound {
@@ -376,6 +414,19 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         }
         scrollRangeToVisible(range)
         if range.length > 0 { showFindIndicator(for: range) }
+    }
+    var vimVisibleRows: Int { max(1, Int(visibleRect.height / max(1, paragraph.minimumLineHeight))) }
+    func vimDisplayLine(from offset: Int, direction: Int, count: Int) -> Int {
+        guard let r = position(offset) else { return offset }
+        let y = max(textContainerOrigin.y, min(bounds.maxY, r.midY + CGFloat(direction * count) * r.height))
+        let target = characterIndexForInsertion(at: NSPoint(x: r.minX, y: y))
+        return target == NSNotFound ? offset : target
+    }
+    func vimScroll(to offset: Int, align: String) {
+        guard let r = position(offset) else { return }
+        let inset =
+            align == "t" ? 0 : (align == "b" ? visibleRect.height - r.height : (visibleRect.height - r.height) / 2)
+        restore(CGPoint(x: visibleRect.minX, y: r.minY - inset))
     }
     private func indexLines() {
         starts = [0]
@@ -422,6 +473,13 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             NSColor.coset.withAlphaComponent(0.048).setFill()
             NSRect(x: 0, y: r.minY, width: bounds.width, height: r.height).fill()
         }
+        if vim.enabled, vim.mode == .normal, window?.firstResponder === self,
+            selectedRange().length == 0, var caret = position(selectedRange().location)
+        {
+            caret.size.width = ("M" as NSString).size(withAttributes: [.font: codeFont]).width
+            NSColor.coset.withAlphaComponent(0.32).setFill()
+            caret.fill()
+        }
         for (peer, range) in remoteSelections where range.length > 0 && NSMaxRange(range) <= modelText.utf16.count {
             let rg = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             peer.nsColor.withAlphaComponent(0.17).setFill()
@@ -435,7 +493,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     }
     private func drawMarkers(in dirtyRect: NSRect) {
         guard let project, let lm = layoutManager, let container = textContainer else { return }
-        if numbered {
+        if numbered || relativeNumbers {
             let issues = project.result?.problems.filter { $0.path == project.active?.path }.map(\.line) ?? []
             let region = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
             let glyphs = lm.glyphRange(forBoundingRect: region, in: container)
@@ -454,7 +512,9 @@ final class SourceView: NSTextView, NSTextViewDelegate {
                 }
                 let ink: NSColor =
                     issues.contains(i + 1) ? .systemRed : (project.line == i + 1 ? .coset : .numberInk)
-                let s = String(i + 1) as NSString
+                let value =
+                    relativeNumbers && (!numbered || project.line != i + 1) ? abs(i + 1 - project.line) : i + 1
+                let s = String(value) as NSString
                 let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
                 let size = s.size(withAttributes: attrs)
                 s.draw(at: NSPoint(x: 34 - size.width, y: r.midY - size.height / 2), withAttributes: attrs)

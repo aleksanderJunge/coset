@@ -16,7 +16,7 @@ struct SharePanel: View {
                         : "To collaborate, create a project in Coset and add the files you want to share to its working folder."
                 )
                 .fixedSize(horizontal: false, vertical: true)
-                if p.shared { SyncOptions(p: p) }
+                if p.shared { SyncOptions(p: p) } else if !p.syncError.isEmpty { SyncIssue(p: p) }
                 HStack {
                     Spacer()
                     Button("Close") { p.sheet = nil }.keyboardShortcut(.cancelAction)
@@ -159,6 +159,24 @@ struct PeoplePanel: View {
     }
 }
 
+struct SyncIssue: View {
+    @ObservedObject var p: Project
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(p.syncError).foregroundStyle(Paint.alert)
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if p.unsent > 0 {
+                Text(
+                    p.unsent == 1
+                        ? "One edit is waiting on this Mac." : "\(p.unsent) edits are waiting on this Mac."
+                )
+                .foregroundStyle(Paint.faint)
+            }
+        }
+        .font(.callout)
+    }
+}
+
 struct SyncOptions: View {
     @ObservedObject var p: Project
     var body: some View {
@@ -171,7 +189,9 @@ struct SyncOptions: View {
             Button(p.paused ? "Resume" : "Pause") { p.sharing(["op": p.paused ? "resume" : "pause"]) }
                 .buttonStyle(OutlineButton()).disabled(!p.isConnected)
         }
-        if !p.online && !p.paused, let detail = p.sync.array("links").first?.str("note"), !detail.isEmpty {
+        if !p.syncError.isEmpty {
+            SyncIssue(p: p)
+        } else if !p.online && !p.paused, let detail = p.sync.array("links").first?.str("note"), !detail.isEmpty {
             Text(detail).font(.callout).foregroundStyle(Paint.faint).lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
         }

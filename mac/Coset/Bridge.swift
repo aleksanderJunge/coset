@@ -106,6 +106,7 @@ final class ServiceClient {
     private var process: Process?
     private var input: FileHandle?
     private var generation = 0
+    private var retiringGeneration: Int?
     private var retry = 0
     private var active = true
     private var next = 0
@@ -164,11 +165,20 @@ final class ServiceClient {
             }
     }
     private func deliver(_ message: JSON, _ token: Int) {
-        guard token == generation, active else { return }
+        guard token == generation, active, token != retiringGeneration else { return }
         switch message.str("type") {
         case "hello":
             connected = true
             retry = 0
+            // Sparkle replaces the bundle while a 0.2 background agent may
+            // still own this socket. Let it checkpoint and exit before the
+            // new app replays any unsent edits. Try at most once per window.
+            if retiringGeneration == nil, message.obj("status")["diskVersion"] == nil {
+                retiringGeneration = token
+                send(["op": "stop"])
+                connected = false
+                return
+            }
         case "reply":
             if let complete = callbacks.removeValue(forKey: message.int("rid")) {
                 if message.flag("ok") {
@@ -189,7 +199,7 @@ final class ServiceClient {
         let pending = callbacks.values
         callbacks.removeAll()
         pending.forEach { $0(.failure(CosetError(message))) }
-        disconnected?(message)
+        if token != retiringGeneration { disconnected?(message) }
         retry = min(retry + 1, 6)
         DispatchQueue.main.asyncAfter(deadline: .now() + Double(retry)) { [weak self] in
             if self?.generation == token { self?.start() }

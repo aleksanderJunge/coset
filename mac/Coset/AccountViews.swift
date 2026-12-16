@@ -185,6 +185,8 @@ struct AccountSheet: View {
                 }
                 .buttonStyle(OutlineButton())
             }
+            Rule()
+            VimControls()
             UpdateOptions()
             HStack {
                 Button("Coset Guide") {

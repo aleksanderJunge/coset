@@ -25,14 +25,14 @@ struct NativeSmoke {
         }
         print("Native editor replica and UTF-16 cursors passed")
         let directory = URL(fileURLWithPath: "demo").standardizedFileURL
-        let paths = ["main.tex", "preamble.tex", "references.bib", "sections/analysis.tex"]
+        let paths = ["main.tex", "preamble.tex", "references.bib", "sections/counting.tex"]
         var source = [String: Data]()
         for path in paths { source[path] = try Data(contentsOf: directory.appendingPathComponent(path)) }
         let tool = Typesetter()
-        let hash = try Data(contentsOf: directory.appendingPathComponent("figures/beats.pdf")).cosetHash
+        let hash = try Data(contentsOf: directory.appendingPathComponent("figures/cosets.pdf")).cosetHash
         func snapshot(_ clean: Bool = false) -> BuildInput {
             BuildInput(
-                root: directory, master: "main.tex", source: source, assets: ["figures/beats.pdf": hash],
+                root: directory, master: "main.tex", source: source, assets: ["figures/cosets.pdf": hash],
                 full: clean)
         }
         func typeset(_ clean: Bool = false) -> TypesetResult {
@@ -51,7 +51,7 @@ struct NativeSmoke {
         let saved = source["main.tex"]!
         source["main.tex"] = Data(
             String(decoding: saved, as: UTF8.self)
-                .replacingOccurrences(of: "two oscillations", with: "two periodic oscillations").utf8)
+                .replacingOccurrences(of: "a positive integer", with: "a positive whole number").utf8)
         guard quick.matches(snapshot()) else { throw CosetError("Cache should accept a body edit") }
         let fast = try quick.pass(snapshot())
         print("Cached preview", fast.duration, "ms")
@@ -72,19 +72,19 @@ struct NativeSmoke {
         source["preamble.tex"] = pre
         source["main.tex"] = Data(
             String(decoding: source["main.tex"]!, as: UTF8.self)
-                .replacingOccurrences(of: "Shape of Sound", with: "World of Sound").utf8)
+                .replacingOccurrences(of: "Cosets and index", with: "Cosets and partitions").utf8)
         guard !quick.matches(snapshot()) else { throw CosetError("Stale master header") }
         let updated = typeset()
         guard updated.pdf != nil, updated.passes == 1, !updated.bibliography else {
             throw CosetError("Warm build failed")
         }
-        let original = source["sections/analysis.tex"]
-        source["sections/analysis.tex"] = Data("\\undefinedControlSequence".utf8)
+        let original = source["sections/counting.tex"]
+        source["sections/counting.tex"] = Data("\\undefinedControlSequence".utf8)
         let failure = typeset()
         guard failure.pdf == nil, failure.problems.first?.line == 1,
-            failure.problems.first?.path == "sections/analysis.tex"
+            failure.problems.first?.path == "sections/counting.tex"
         else { throw CosetError("Expected navigable error: \(failure.problems)") }
-        source["sections/analysis.tex"] = original
+        source["sections/counting.tex"] = original
         guard typeset().pdf != nil else { throw CosetError("Expected recovery") }
         let fwd = try Tool.run("synctex", ["view", "-i", "21:1:./main.tex", "-o", "main.pdf"], folder: tool.folder)
         print(fwd.1.prefix(330))

@@ -29,9 +29,19 @@ Click a coauthor’s initial to follow their cursor. In **People**, pause sync o
 
 ![An invitation addressed to a sample account](docs/Invitations.png)
 
+### Upgrading a shared project from 0.2.0
+
+Choose **Coset → Check for Updates**. If a paper with **Needs attention** blocks the restart, close its window and run the update from Projects. Reopen the same working folder after updating. Coset replays queued edits and catches up with the other writers. Allow it to reach **Up to date**. Reload stale buffers in other editors before saving again.
+
 ### Upgrading from 0.1.0
 
 Only the central service can connect collaborators. The previous invitation links and nearby sessions no longer work. Your working files remain on disk. Accounts are specific to this Mac login and kept in the login Keychain. There is no account transfer or recovery yet. See [the server operator guide](docs/Architecture.md#server-operations) for issuing registration keys.
+
+## Editor and preview
+
+Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Escape** to return to Normal mode. Add personal configuration files in **Settings → Configure Vim**. See [Vim mode](docs/Vim.md) for supported commands and an example vimrc.
+
+**Example Paper** opens a short chapter on cosets and index. In the live preview, Coset keeps the current page visible while rendering its replacement and batches rapid changes from coauthors.
 
 ## Working with files
 
@@ -48,6 +58,8 @@ On a Mac with Apple command line tools, Rust 1.89 or newer and Python 3, run
 scripts/build.sh
 open .build/Local/Coset.app
 ```
+
+For a separate universal trial build, run `scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
 
 The local build uses the host architecture and disables the production update feed. The build downloads the pinned Sparkle framework and checks its SHA-256 digest. Cargo dependencies are locked. The Swift build was tested with Swift 6.3 in Swift 5 language mode.
 

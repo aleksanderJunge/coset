@@ -368,3 +368,19 @@ final class Typesetter {
         }
     }
 }
+
+/// Incoming edits sync immediately. Only their typesetting waits for a pause.
+/// Local input takes priority, and both paths make progress during long bursts.
+struct BuildTiming {
+    private var first: TimeInterval?
+    private var local = false
+    mutating func delay(remote: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
+        if remote && local { return nil }  // Keep the earlier local timer.
+        if !remote { local = true }
+        let start = first ?? now
+        first = start
+        let idle: TimeInterval = local ? 0.095 : 0.62
+        let maximum: TimeInterval = local ? 0.42 : 2
+        return min(idle, max(0, maximum - (now - start)))
+    }
+}

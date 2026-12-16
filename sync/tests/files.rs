@@ -221,3 +221,71 @@ fn changing_ignore_does_not_break_other_edits_or_send_private_changes() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn upgrade_with_two_queued_edits_external_save_and_peer_on_later_pages() -> Result<()> {
+    let folders = [tempdir()?, tempdir()?, tempdir()?, tempdir()?];
+    let (a, b) = (folders[0].path(), folders[1].path());
+    let (db_a, db_b) = (folders[2].path(), folders[3].path());
+    let path = a.join("main.tex");
+    let mut body = String::new();
+    for i in 0..1800 {
+        body.push_str(&format!(
+            "Line {i}: Let H be a subgroup of G. The class of x is given by $xH$. See Lemma {i}.\n"
+        ));
+    }
+    let initial = format!("Introduction.\nNotation.\n{body}Proof.\n");
+    fs::write(&path, &initial)?;
+    fs::write(a.join("references.bib"), "@book{example, year={2026}}")?;
+    let mut first = Workspace::open(a, db_a)?;
+    let mut second = Workspace::open(b, db_b)?;
+    first.reconcile()?;
+    sync(&first, &mut second)?;
+    let id = first
+        .doc
+        .entries()?
+        .into_iter()
+        .find(|f| f.path == "main.tex")
+        .unwrap()
+        .id;
+    let mut editor = Replica::load(&first.doc.snapshot())?;
+    let v = editor.version();
+    editor.splice(&id, 0, 0, "I")?;
+    let one = editor.delta(&v)?;
+    let v = editor.version();
+    editor.splice(&id, 1, 0, ". ")?;
+    let two = editor.delta(&v)?;
+    first.store.checkpoint(&mut first.doc)?;
+    drop(first);
+    // The disk change and both journal records predate the next launch.
+    let edited = initial.replace("Notation.", "Notation and conventions (α, β).");
+    fs::write(&path, &edited)?;
+    let mut peer = Replica::load(&second.doc.snapshot())?;
+    let v = peer.version();
+    peer.splice(&id, peer.length(&id)? - 2, 0, " of the theorem")?;
+    let later = peer.delta(&v)?;
+    second.receive(CHANGE, &later, None)?;
+    second.reconcile()?;
+    let mut first = Workspace::open(a, db_a)?;
+    // Remote first, then the out-of-order local journal and the external save.
+    first.receive(CHANGE, &later, Some("server"))?;
+    first.receive(CHANGE, &two, None)?;
+    first.receive(CHANGE, &one, None)?;
+    assert!(!first.doc.missing_dependencies());
+    first.reconcile()?;
+    let expected = format!("I. {}", edited.replace("Proof.", "Proof of the theorem."));
+    assert!(fs::read_to_string(&path)? == expected);
+    sync(&first, &mut second)?;
+    assert!(fs::read_to_string(b.join("main.tex"))? == expected);
+    assert_eq!(first.doc.version(), second.doc.version());
+    let seq = first.store.latest()?;
+    first.store.checkpoint(&mut first.doc)?;
+    drop(first);
+    let mut first = Workspace::open(a, db_a)?;
+    assert!(!first.receive(CHANGE, &one, None)?);
+    assert!(!first.receive(CHANGE, &two, None)?);
+    first.reconcile()?;
+    assert_eq!(first.store.latest()?, seq);
+    assert!(first.doc.text(&id)? == expected);
+    Ok(())
+}

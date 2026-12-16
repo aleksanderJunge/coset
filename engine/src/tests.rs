@@ -49,9 +49,8 @@ fn external_file_has_its_own_base() -> Result<()> {
     let id = a.new_text("a.tex", "North and south")?;
     let base = a.version();
     a.splice(&id, 5, 0, " pole")?;
-    let mut file = a.fork(&base)?;
-    file.update(&id, "North and south pole")?;
-    a.merge(&mut file)?;
+    let (_, bytes) = a.edit_at(&base, |file| file.update(&id, "North and south pole"))?;
+    a.receive(&bytes)?;
     assert_eq!(a.text(&id)?, "North pole and south pole");
     Ok(())
 }
@@ -104,5 +103,68 @@ fn end_anchors_track_terminal_unicode() -> Result<()> {
     a.splice(&id, 0, 0, "First. ")?;
     assert_eq!(a.resolve(&id, &start)?, 13);
     assert_eq!(a.resolve(&id, &end)?, 15);
+    Ok(())
+}
+
+#[test]
+fn disk_edit_carries_only_its_own_changes() -> Result<()> {
+    let mut origin = Replica::new();
+    let id = origin.new_text("proof.tex", "A result.\nProof.\n")?;
+    let heading = origin.new_text("intro.tex", "Introduction")?;
+    let initial = origin.snapshot();
+    let base = origin.version();
+    let mut later = Replica::load(&initial)?;
+    later.splice(&id, 15, 0, " by induction")?;
+    later.update(&heading, "Introduction and notation")?;
+    let peer = later.delta(&base)?;
+    origin.receive(&peer)?;
+    let now = origin.version();
+    let (unchanged, empty) =
+        origin.edit_at(&base, |file| file.update(&id, "A result.\nProof.\n"))?;
+    assert_eq!(unchanged, base);
+    assert!(empty.is_empty());
+    let (disk_heads, bytes) = origin.edit_at(&base, |file| {
+        assert_eq!(file.text(&id)?, "A result.\nProof.\n");
+        assert_eq!(file.text(&heading)?, "Introduction");
+        file.update(&id, "The result.\nProof.\n")
+    })?;
+    assert_eq!(origin.version(), now);
+    // A peer that hasn't seen the other change must see *only* the disk edit.
+    let mut reader = Replica::load(&initial)?;
+    reader.receive(&bytes)?;
+    assert!(!reader.missing_dependencies());
+    assert_eq!(reader.version(), disk_heads);
+    assert_eq!(reader.text(&id)?, "The result.\nProof.\n");
+    assert_eq!(reader.text(&heading)?, "Introduction");
+    reader.receive(&peer)?;
+    origin.receive(&bytes)?;
+    assert_eq!(reader.version(), origin.version());
+    assert_eq!(reader.text(&id)?, "The result.\nProof by induction.\n");
+    assert_eq!(reader.text(&heading)?, "Introduction and notation");
+    let concurrent = reader.version();
+    assert_eq!(concurrent.len(), 2);
+    reader.splice(&id, 0, 0, "§ ")?;
+    let (_, second) = reader.edit_at(&concurrent, |file| {
+        file.update(&id, "The result.\nProof by induction on n.\n")
+    })?;
+    reader.receive(&second)?;
+    assert_eq!(
+        reader.text(&id)?,
+        "§ The result.\nProof by induction on n.\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_disk_heads_are_rejected_before_editing() -> Result<()> {
+    let mut doc = Replica::new();
+    doc.new_text("paper.tex", "Keep this")?;
+    let before = doc.version();
+    for invalid in [vec!["00".repeat(32)], vec!["bogus".to_owned()]] {
+        assert!(doc
+            .edit_at(&invalid, |_| panic!("used an unknown base"))
+            .is_err());
+    }
+    assert_eq!(doc.version(), before);
     Ok(())
 }

@@ -43,7 +43,11 @@ final class ProjectWindow: NSWindowController, NSWindowDelegate {
             styleMask: [.titled, .resizable, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered,
             defer: false)
         super.init(window: w)
-        w.title = p.name + " — Coset"
+        #if COSET_NIGHTLY
+            w.title = p.name + " — Coset Nightly"
+        #else
+            w.title = p.name + " — Coset"
+        #endif
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
         w.isReleasedWhenClosed = false
@@ -77,6 +81,8 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         return (NSApp.mainWindow?.windowController as? ProjectWindow)?.project ?? windows.last?.project
     }
     private var prepared = false
+    private weak var vimMenuItem: NSMenuItem?
+    @objc private func updateVimItem() { vimMenuItem?.state = VimSettings.shared.enabled ? .on : .off }
     private var quitting = false
     private(set) var libraryWindow: NSWindow?
     @MainActor func showProjects(_ section: LibrarySection? = nil) {
@@ -112,7 +118,10 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         }
     }
     func applicationDidBecomeActive(_ notification: Notification) {
-        if prepared && !Application.testing { ProjectLibrary.shared.refresh() }
+        if prepared && !Application.testing {
+            ProjectLibrary.shared.refresh()
+            VimSettings.shared.reload()
+        }
     }
 
     private var pendingOpen = [URL]()
@@ -186,7 +195,8 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         } else {
             showProjects()
         }
-        if !pendingOpen.isEmpty || !windows.isEmpty { ProjectLibrary.shared.start() }
+        // The local example can be explored without a Keychain prompt.
+        if !windows.isEmpty && !CommandLine.arguments.contains("--example") { ProjectLibrary.shared.start() }
         if !Application.testing { NSApp.activate(ignoringOtherApps: true) }
         #if COSET_QA
             QA.start()
@@ -224,7 +234,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             guard let example = Bundle.main.url(forResource: "Example", withExtension: nil) else {
                 throw CosetError("The example is missing from this app bundle.")
             }
-            let folder = home.appendingPathComponent("Examples/The Shape of Sound")
+            let folder = home.appendingPathComponent("Examples/Cosets and Index")
             let fm = FileManager.default
             if !fm.fileExists(atPath: folder.path) {
                 try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -373,6 +383,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             }
         case "guide": showGuide()
         case "updates": Updates.shared.check()
+        case "vim": VimSettings.shared.activate(!VimSettings.shared.enabled)
         case "example": example()
         case "recent": if let path = item.toolTip { open(URL(fileURLWithPath: path)) }
         default:
@@ -389,6 +400,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             case "settings": p.sheet = .settings
             case "undo", "redo":
                 let responder = (NSApp.keyWindow ?? p.window)?.firstResponder
+                if let source = responder as? SourceView, source.vim.enabled { source.vim.leaveFocus() }
                 let manager = (responder as? SourceView)?.history ?? responder?.undoManager
                 if action == "undo" { manager?.undo() } else { manager?.redo() }
             case "find": find(p)
@@ -493,6 +505,12 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         add(edit, "Bold", "bold", "b")
         add(edit, "Emphasis", "emph", "i")
         add(edit, "Inline Math", "math", "m", [.option, .command])
+        edit.addItem(.separator())
+        add(edit, "Vim Mode", "vim")
+        vimMenuItem = edit.items.last
+        updateVimItem()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateVimItem), name: VimSettings.changed, object: nil)
         let view = menu("View")
         add(view, "Toggle Sidebar", "sidebar", "s", [.command, .option])
         add(view, "Source Only", "source", "1")

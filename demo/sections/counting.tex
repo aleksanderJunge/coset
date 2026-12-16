@@ -1,0 +1,51 @@
+\clearpage
+\section{The index of a subgroup}
+
+The number of distinct left cosets of $H$ in $G$ is called
+the \emph{index} of $H$ in $G$ and is denoted by $[G:H]$.
+Inversion carries $aH$ onto $Ha^{-1}$. Since inversion is
+its own inverse, the number of right cosets is also $[G:H]$.
+
+\begin{example}\label{ex:permutations}
+Let $G=S_3$ and $H=\langle(12)\rangle=\{e,(12)\}$.
+Composing permutations from right to left, we obtain
+\[
+    (13)H=\{(13),(123)\},\qquad H(13)=\{(13),(132)\}.
+\]
+Thus a left coset and a right coset may meet without
+coinciding. The two partitions are shown in
+Figure~\ref{fig:partitions}.
+\end{example}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=.89\linewidth]{figures/cosets}
+  \caption{Left and right cosets of $\langle(12)\rangle$ in $S_3$.
+    Each line joins two occurrences of the same permutation.}
+  \label{fig:partitions}
+\end{figure}
+
+\begin{theorem}[Lagrange]\label{thm:lagrange}
+If $G$ is a finite group and $H$ is a subgroup of $G$, then
+\[
+    |G|=[G:H]\,|H|.
+\]
+In particular, the order of $H$ divides the order of $G$.
+\end{theorem}
+
+\begin{proof}
+For each $a\in G$ the map $H\to aH$, $h\mapsto ah$, is
+a bijection with inverse $x\mapsto a^{-1}x$. By
+Corollary~\ref{cor:partition}, $G$ is a disjoint union of
+$[G:H]$ such sets, each of cardinality $|H|$.
+\end{proof}
+
+\section*{Exercises}
+\begin{enumerate}
+  \item Prove that $aH$ is a subgroup of $G$ if and only if $a\in H$.
+  \item Let $K\leq H\leq G$, where $G$ is finite.
+    Show that $[G:K]=[G:H][H:K]$. Can the hypothesis
+    that $G$ is finite be omitted?
+\end{enumerate}
+
+\nocite{judson}

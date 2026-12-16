@@ -13,6 +13,11 @@ case "${1:-}" in
         build=.build/Release
         id=studio.coset.editor
         ;;
+    --nightly)
+        build=.build/Nightly
+        id=studio.coset.nightly
+        swiftflags+=(-D COSET_NIGHTLY)
+        ;;
     --tests|--qa)
         build=.build/QA
         id=studio.coset.qa
@@ -24,7 +29,7 @@ case "${1:-}" in
         more+=(tests/QA.swift)
         ;;
     "") ;;
-    *) echo "Use scripts/build.sh [--release|--tests|--qa]" >&2; exit 2 ;;
+    *) echo "Use scripts/build.sh [--release|--nightly|--tests|--qa]" >&2; exit 2 ;;
 esac
 mkdir -p .build/modules "$build"
 stage=$(mktemp -d "$PWD/.build/bundle-XXXXXX")
@@ -41,12 +46,17 @@ if [[ "$id" != studio.coset.editor ]]; then
         /usr/libexec/PlistBuddy -c "Delete :$property" "$app/Info.plist"
     done
 fi
+if [[ "$id" == studio.coset.nightly ]]; then
+    for property in CFBundleName CFBundleDisplayName; do
+        /usr/libexec/PlistBuddy -c "Set :$property Coset Nightly" "$app/Info.plist"
+    done
+fi
 ditto "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle.framework"
 cp "$sparkle/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"
 cp .build/Coset.icns .build/MenuTemplate.png docs/ThirdParty.txt mac/Resources/* "$app/Resources/"
 ditto demo "$app/Resources/Example"
 archs=("$(uname -m)")
-if [[ "$id" == studio.coset.editor ]]; then
+if [[ "$id" == studio.coset.editor || "$id" == studio.coset.nightly ]]; then
     archs=(arm64 x86_64)
     # Keep local paths out of distributed panic locations.
     export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
@@ -55,7 +65,7 @@ fi
 for arch in "${archs[@]}"; do
     rustarch=$arch
     if [[ "$arch" == arm64 ]]; then rustarch=aarch64; fi
-    if [[ "$id" == studio.coset.editor ]]; then
+    if [[ "$id" == studio.coset.editor || "$id" == studio.coset.nightly ]]; then
         cargo build --locked --release --target "$rustarch-apple-darwin"
         rust="$PWD/target/$rustarch-apple-darwin/release"
     elif [[ "$id" == studio.coset.checks ]]; then
@@ -87,7 +97,7 @@ for name in Coset CosetStatus Service; do
         lipo "$output" -verify_arch arm64 x86_64
     fi
 done
-if [[ "$id" == studio.coset.editor ]]; then
+if [[ "$id" == studio.coset.editor || "$id" == studio.coset.nightly ]]; then
     # Strip the linker's debug map, which can retain absolute archive paths.
     strip -S "$app/MacOS/Coset"
     if LC_ALL=C grep -aFq "$HOME/" "$app/MacOS/Coset" "$app/Helpers/"*; then

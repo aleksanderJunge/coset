@@ -90,7 +90,13 @@ enum AccountStore {
         static func save(_ account: Account) throws { testAccount = account }
     #else
         private static var query: [String: Any] {
-            let bundle = Bundle.main.bundleIdentifier ?? "studio.coset.local"
+            // The nightly is a separate app but connects to the same Coset
+            // account. Keychain still controls access for this executable.
+            #if COSET_NIGHTLY
+                let bundle = "studio.coset.editor"
+            #else
+                let bundle = Bundle.main.bundleIdentifier ?? "studio.coset.local"
+            #endif
             return [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: bundle + ".account.v2",

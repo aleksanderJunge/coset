@@ -1,30 +1,40 @@
-% Layout of this short research note
-\usepackage[paperwidth=167mm,paperheight=228mm,
-  top=17mm,bottom=19mm,left=18mm,right=18mm]{geometry}
-\usepackage{amsmath,graphicx,mathpazo,xcolor}
-\usepackage[scaled=.90]{helvet}
-\definecolor{ink}{HTML}{18262F}
-\definecolor{accent}{HTML}{146C67}
-\AtBeginDocument{\color{ink}}
-\setlength{\parindent}{0pt}
-\setlength{\parskip}{.43em}
-\setlength{\intextsep}{10pt}
-\setlength{\abovedisplayskip}{8pt}
-\setlength{\belowdisplayskip}{8pt}
+% A short chapter set in Palatino.
+\usepackage[paperwidth=166mm,paperheight=234mm,
+  top=21mm,bottom=19mm,left=19mm,right=19mm,
+  headsep=7mm,headheight=14pt]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathpazo,graphicx,url}
+\usepackage[T1]{fontenc}
+\linespread{1.035}
+\setlength{\parindent}{1.2em}
 \setlength{\emergencystretch}{1em}
+\setlength{\intextsep}{10pt}
+\raggedbottom
+
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[chapter]
+\newtheorem{example}[definition]{Example}
+\theoremstyle{plain}
+\newtheorem{proposition}[definition]{Proposition}
+\newtheorem{corollary}[definition]{Corollary}
+\newtheorem{theorem}[definition]{Theorem}
+
 \makeatletter
-\renewcommand{\and}{\quad\textcolor{accent}{\textbullet}\quad}
-\renewcommand{\maketitle}{%
-  \noindent{\sffamily\bfseries\footnotesize\color{accent}%
-    ACOUSTICS\quad/\quad RESEARCH NOTE\hfill 01}\par
-  \vspace{1pt}{\color{accent}\hrule height .7pt}
-  \vspace{15pt}{\fontsize{26}{30}\selectfont\bfseries\@title\par}
-  \vspace{1pt}{\large\@author\par}\vspace{12pt}}
-\renewenvironment{abstract}
-  {\noindent\begingroup\small\linespread{1.04}\selectfont
-    \textbf{\textcolor{accent}{Abstract.}}\enspace\ignorespaces}
-  {\par\endgroup\vspace{3pt}}
+\renewcommand{\@makechapterhead}[1]{%
+  \noindent{\large\scshape Chapter \thechapter\par}
+  \vspace{6pt}
+  \noindent{\fontsize{25}{29}\selectfont\bfseries #1\par}
+  \vspace{18pt}}
+\def\ps@chapterpages{%
+  \def\@oddhead{\small\thepage\hfil\textsc{\topic}\hfil Chapter \thechapter}%
+  \let\@evenhead\@oddhead
+  \let\@oddfoot\@empty\let\@evenfoot\@empty}
+\pagestyle{chapterpages}
 \renewcommand\section{\@startsection{section}{1}{0pt}
-  {2.1ex plus .6ex minus .2ex}{.55ex}
-  {\normalfont\Large\bfseries}}
+  {-2.6ex plus -.5ex minus -.2ex}{1.2ex}
+  {\normalfont\large\bfseries}}
+\renewenvironment{thebibliography}[1]
+  {\par\medskip\small\noindent\textsc{Further reading}\par\nobreak
+   \begin{list}{[\arabic{enumiv}]}{\usecounter{enumiv}
+     \setlength{\topsep}{3pt}\setlength{\leftmargin}{1.6em}}}
+  {\end{list}}
 \makeatother

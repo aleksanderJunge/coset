@@ -1,42 +1,67 @@
-\documentclass[11pt]{article}
+\documentclass[11pt,oneside,openany]{book}
 \input{preamble}
-
-\title{The Shape of Sound}
-\author{Mira Holm \and Elias Chen}
-\date{}
+\newcommand{\topic}{Cosets and index}
 
 \begin{document}
-\maketitle
+\chapter{\topic}
 
-\begin{abstract}
-Two pure tones, played together, produce a pulse
-that neither contains alone. We study how the
-distance between their frequencies determines
-the rhythm of the resulting sound.
-\end{abstract}
+Let $m$ be a positive integer. The integers which leave
+remainder $r$ upon division by $m$ form the set
+\[
+    r+m\mathbb Z=\{r+mk\mid k\in\mathbb Z\},
+    \qquad 0\leq r<m.
+\]
+Thus the residue classes modulo $m$ are translates of the
+subgroup $m\mathbb Z$ of $\mathbb Z$. We shall examine the
+corresponding decomposition of an arbitrary group.
 
-\section{Superposition}
+\section{Cosets of a subgroup}
 
-Consider two oscillations of equal amplitude
-with frequencies $f_1$ and $f_2$. Their sum
-at time $t$ is
-\begin{equation}
-  y(t) = \sin(2\pi f_1 t) + \sin(2\pi f_2 t).
-  \label{eq:signal}
-\end{equation}
+\begin{definition}
+Let $H$ be a subgroup of a group $G$, and let $a\in G$.
+The \emph{left coset} and the \emph{right coset} of $H$
+determined by $a$ are, respectively,
+\[
+    aH=\{ah\mid h\in H\}, \qquad Ha=\{ha\mid h\in H\}.
+\]
+The element $a$ is called a \emph{representative} of $aH$.
+\end{definition}
 
-\begin{figure}[ht]
-  \centering
-  \includegraphics[width=\linewidth]{figures/beats}
-  \caption{Two nearby tones and their envelope.}
-  \label{fig:beats}
-\end{figure}
+Since $e\in H$, we have $a\in aH$. Which other elements
+of $G$ represent the same coset?
 
-Where the waves align, the sound grows louder.
-Half a beat later, the waves cancel and the
-room falls quiet.
+\begin{proposition}\label{prop:test}
+For $a,b\in G$, the following conditions are equivalent:
+\[
+    aH=bH,\qquad b\in aH,\qquad a^{-1}b\in H.
+\]
+\end{proposition}
 
-\input{sections/analysis}
+\begin{proof}
+If $aH=bH$, then $b\in bH=aH$. Now $b\in aH$ if and
+only if $b=ah$ for some $h\in H$, or equivalently,
+$a^{-1}b\in H$. Finally, if $b=ah$ with $h\in H$, then
+$bH=a(hH)=aH$, since multiplication by $h$ permutes $H$.
+\end{proof}
+
+\begin{corollary}\label{cor:partition}
+The distinct left cosets of $H$ form a partition of $G$.
+\end{corollary}
+
+\begin{proof}
+Every $a\in G$ lies in $aH$. If $x\in aH\cap bH$, then
+Proposition~\ref{prop:test} gives $aH=xH=bH$.
+\end{proof}
+
+For $r,s\in\mathbb Z$, Proposition~\ref{prop:test} takes the familiar form
+\[
+    r+m\mathbb Z=s+m\mathbb Z
+    \quad\Longleftrightarrow\quad m\mid(s-r).
+\]
+In particular, $0,1,\ldots,m-1$ form a complete system
+of representatives for the cosets of $m\mathbb Z$ in $\mathbb Z$.
+
+\input{sections/counting}
 
 \bibliographystyle{plain}
 \bibliography{references}

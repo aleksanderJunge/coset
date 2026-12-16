@@ -75,6 +75,9 @@ final class ProjectLibrary: ObservableObject {
     private var prefs: UserDefaults {
         #if COSET_QA
             return UserDefaults(suiteName: "studio.coset.check.\(ProcessInfo.processInfo.processIdentifier)")!
+        #elseif COSET_NIGHTLY
+            // Use the existing folder bindings without changing editor preferences.
+            return UserDefaults(suiteName: "studio.coset.editor") ?? .standard
         #else
             return .standard
         #endif

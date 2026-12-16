@@ -34,11 +34,12 @@ final class Project: ObservableObject {
     let replica = Replica()
     let service: ServiceClient
     let typesetter = Typesetter()
+    let vimStatus = VimStatus()
     let git: GitController
     let session = UUID().uuidString
     let key: String
     let defaults = UserDefaults.standard
-    private var state: URL?
+    private(set) var state: URL?
     private var outbox: [String: String] = [:]
     private var presenceCounter = 0
     private var presencePending = false
@@ -47,8 +48,9 @@ final class Project: ObservableObject {
     private var foldersChanged: DispatchWorkItem?
     private var typesetWork: DispatchWorkItem?
     private var heartbeat: Timer?
-    private var firstEdit: Date?
+    private var buildTiming = BuildTiming()
     private var syncIssue = ""
+    @Published private var journalIssue = ""
     private var buildSerial = 0
     private var latestApplied = 0
     private var verifiedPDF: Data?
@@ -65,6 +67,9 @@ final class Project: ObservableObject {
     func history(for id: String) -> UndoManager {
         if let prior = histories[id] { return prior }
         let h = UndoManager()
+        // Commands may span several event-loop turns, and a single key mapping
+        // may perform more than one edit. SourceView sets explicit boundaries.
+        h.groupsByEvent = false
         h.levelsOfUndo = 500
         histories[id] = h
         return h
@@ -133,14 +138,22 @@ final class Project: ObservableObject {
     var online: Bool { sync.flag("online") }
     var paused: Bool { sync.flag("paused") }
     var syncError: String {
-        if !isConnected { return syncIssue }
+        if !journalIssue.isEmpty { return journalIssue }
+        if !isConnected {
+            if syncIssue.contains("MissingOps") {
+                return
+                    "The folder service stopped while importing an external save. Coset will reconnect and retry your queued edits."
+            }
+            return syncIssue
+        }
         return status.str("error")
     }
     var warnings: [String] { status["warnings"] as? [String] ?? [] }
-    var synced: Bool { unsent == 0 && isConnected && online && sync.flag("synced") }
+    var synced: Bool { !dirty && syncError.isEmpty && isConnected && online && sync.flag("synced") }
     var dirty: Bool { unsent > 0 || status.str("disk") == "writing" }
     var saveLabel: String {
-        if !syncError.isEmpty { return "Needs attention" }
+        if !journalIssue.isEmpty { return "Check local edits" }
+        if !syncError.isEmpty { return isConnected ? "Folder sync issue" : "Reconnecting…" }
         if !isConnected { return "Connecting…" }
         if dirty { return "Saving…" }
         if !shared { return "Saved on Mac" }
@@ -191,6 +204,7 @@ final class Project: ObservableObject {
             completion()
             return
         }
+        editor?.vim.reset()
         closed = true
         heartbeat?.invalidate()
         heartbeat = nil
@@ -238,7 +252,15 @@ final class Project: ObservableObject {
                 state = home
                 status = msg.obj("status")
                 _ = try replica.receive(msg.str("data"))
-                try replayLocal(home)
+                do {
+                    try replayLocal(home)
+                    journalIssue = ""
+                } catch {
+                    journalIssue =
+                        "Coset couldn’t restore all queued edits. Keep the existing folder and its recovery files. "
+                        + error.localizedDescription
+                    throw CosetError(journalIssue)
+                }
                 try refresh()
                 ready = true
                 if let access = pendingAccess {
@@ -261,7 +283,8 @@ final class Project: ObservableObject {
                 let old = status
                 status = msg
                 if old.str("rules") != msg.str("rules") { try refresh() }
-                if !old.str("error").isEmpty && msg.str("error").isEmpty && !outbox.isEmpty {
+                if journalIssue.isEmpty && !old.str("error").isEmpty && msg.str("error").isEmpty && !outbox.isEmpty
+                {
                     for (token, data) in outbox { deliver(data, token: token) }
                 }
                 if msg.str("disk") == "saved", old.str("disk") != "saved" || old.int("seq") != msg.int("seq") {
@@ -307,30 +330,47 @@ final class Project: ObservableObject {
         }
     }
     private func applyIncoming(_ events: [JSON]) throws {
+        editor?.vim.flushMapping()
         let selected = editor?.selectedRange() ?? NSRange(location: 0, length: 0)
         let anchor = replica.anchor(activeID, selected)
         var changed = false
         for e in events { if try replica.receive(e.str("data")) { changed = true } }
-        if changed { try refresh(selection: replica.resolve(activeID, anchor)) }
+        if changed { try refresh(selection: replica.resolve(activeID, anchor), incoming: true) }
     }
     private func replayLocal(_ home: URL) throws {
         let dir = home.appendingPathComponent("Outbox", isDirectory: true)
         try FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        for url in try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-            .filter({ $0.pathExtension == "pending" })
-        {
-            guard let bytes = try? Data(contentsOf: url), let s = String(data: bytes, encoding: .utf8) else {
-                continue
-            }
+        let files = try FileManager.default
+            .contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+            )
+            .filter { $0.pathExtension == "pending" }
+        var dates = [String: Date]()
+        for url in files {
             let token = url.deletingPathExtension().lastPathComponent
+            let properties = try url.resourceValues(forKeys: [
+                .isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey,
+            ])
+            guard properties.isRegularFile == true, properties.isSymbolicLink != true else {
+                throw CosetError("Unexpected file in the local edit queue.")
+            }
+            let s = try String(contentsOf: url, encoding: .utf8)
+            var encoded = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            encoded += String(repeating: "=", count: (4 - encoded.utf8.count % 4) % 4)
+            guard let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.cosetHash == token else {
+                throw CosetError("An edit in the recovery journal failed its integrity check.")
+            }
+            dates[token] = properties.contentModificationDate
             outbox[token] = s
         }
         unsent = outbox.count
-        for (token, delta) in outbox {
-            _ = try replica.receive(delta)
-            deliver(delta, token: token)
+        let pending = outbox.sorted {
+            (dates[$0.key] ?? .distantFuture, $0.key) < (dates[$1.key] ?? .distantFuture, $1.key)
         }
+        for (_, delta) in pending { _ = try replica.receive(delta) }
+        for (token, delta) in pending { deliver(delta, token: token) }
     }
     private func deliver(_ data: String, token: String) {
         guard service.connected else { return }
@@ -367,7 +407,7 @@ final class Project: ObservableObject {
         return result.str("id")
     }
 
-    private func refresh(selection: NSRange? = nil) throws {
+    private func refresh(selection: NSRange? = nil, incoming: Bool = false) throws {
         let newFiles = try replica.entries(rules: status.str("rules"))
         let old = files
         if newFiles != files { files = newFiles }
@@ -406,7 +446,7 @@ final class Project: ObservableObject {
         }
         if old.filter({ !$0.isSource }) != files.filter({ !$0.isSource }) { assetRevision += 1 }
         updateIndex()
-        queueBuild()
+        if !incoming || old != newFiles { queueBuild(incoming: incoming) }
         redrawPeers()
     }
 
@@ -451,6 +491,7 @@ final class Project: ObservableObject {
     func select(_ id: String) {
         guard let f = file(id) else { return }
         if activeID != id {
+            editor?.vim.reset()
             if let editor, !activeID.isEmpty {
                 savedPositions[activeID] = editor.selectedRange()
                 savedMarks[activeID] = replica.anchor(activeID, editor.selectedRange())
@@ -503,6 +544,7 @@ final class Project: ObservableObject {
         NSWorkspace.shared.open(folder)
     }
     func saveNow(_ completion: (() -> Void)? = nil) {
+        editor?.vim.flushMapping()
         guard service.connected else {
             notify("Waiting for the local service")
             return
@@ -605,10 +647,16 @@ extension Project {
     func toggleLive() {
         live.toggle()
         defaults.set(live, forKey: projectKey + ".live")
-        if live { build() } else { typesetWork?.cancel() }
+        if live { build() } else { cancelBuildTimer() }
     }
-    func queueBuild() {
+    private func cancelBuildTimer() {
+        typesetWork?.cancel()
+        typesetWork = nil
+        buildTiming = BuildTiming()
+    }
+    func queueBuild(incoming: Bool = false) {
         guard master != nil else {
+            cancelBuildTimer()
             lastPDF = nil
             verifiedPDF = nil
             result = nil
@@ -619,15 +667,15 @@ extension Project {
             buildSerial += 1
             return
         }
-        if firstEdit == nil { firstEdit = Date() }
-        if let firstEdit, Date().timeIntervalSince(firstEdit) > 0.42 {
+        guard let delay = buildTiming.delay(remote: incoming && lastPDF != nil) else { return }
+        if delay <= 0 {
             build()
             return
         }
         typesetWork?.cancel()
         let op = DispatchWorkItem { [weak self] in self?.build() }
         typesetWork = op
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.095, execute: op)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: op)
     }
     func buildInput(full: Bool) -> BuildInput? {
         guard let master else { return nil }
@@ -640,8 +688,7 @@ extension Project {
     }
     func build(full: Bool = false) {
         guard !closed else { return }
-        typesetWork?.cancel()
-        firstEdit = nil
+        cancelBuildTimer()
         guard let input = buildInput(full: full) else {
             if ready { notify("Add a .tex file to start typesetting") }
             return
@@ -653,6 +700,8 @@ extension Project {
             guard let self, !self.closed, self.master?.path == input.master else { return }
             if serial == self.buildSerial { self.building = false }
             guard serial >= self.latestApplied else { return }
+            // Avoid flashing an error from a partial remote edit already superseded by newer input.
+            if !full && result.pdf == nil && self.lastPDF != nil && self.typesetWork != nil { return }
             if result.waitingForAsset && self.assetRetries < 3 && serial == self.buildSerial && self.live {
                 self.assetRetries += 1
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 * Double(self.assetRetries)) { [weak self] in
