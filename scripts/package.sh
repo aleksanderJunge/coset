@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prepare the three GitHub release assets. Publishing is a separate step.
+# Prepare the GitHub release assets. Publishing is a separate step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 app=.build/Release/Coset.app
@@ -46,7 +46,16 @@ swiftc -module-cache-path .build/modules scripts/verify-update.swift -o "$stage/
 ditto -x -k "$stage/Coset-macOS.zip" "$stage/check"
 codesign --verify --deep --strict "$stage/check/Coset.app"
 cmp "$info" "$stage/check/Coset.app/Contents/Info.plist"
-(cd "$stage" && shasum -a 256 Coset-macOS.zip appcast.xml > SHA256SUMS)
+archives=(Coset-macOS.zip appcast.xml)
+if [[ -f "$app/Contents/Helpers/coset-tex" ]]; then
+    # Keep the source ZIP out of Sparkle's scan of installable archives.
+    lipo "$app/Contents/Helpers/coset-tex" -verify_arch arm64 x86_64
+    cmp typeset/.build/native/coset-tex "$app/Contents/Helpers/coset-tex"
+    python3 -B typeset/Native/source.py
+    cp typeset/.build/CosetTypeset-source.zip "$stage/"
+    archives+=(CosetTypeset-source.zip)
+fi
+(cd "$stage" && shasum -a 256 "${archives[@]}" > SHA256SUMS)
 mkdir -p dist
-cp "$stage"/{Coset-macOS.zip,appcast.xml,SHA256SUMS} dist/
+for file in "${archives[@]}" SHA256SUMS; do cp "$stage/$file" dist/; done
 echo "Verified Coset $version in dist/"

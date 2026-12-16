@@ -50,7 +50,9 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     private var tabWidth = 4
     private(set) lazy var vim = VimSession(self)
     private(set) lazy var vimScroll = VimScroll(self)
-    private var decorationTimer: DispatchWorkItem?
+    private var pairWork: DispatchWorkItem?
+    private var pairRevision = 0
+    private let pairQueue = DispatchQueue(label: "studio.coset.matching", qos: .userInitiated)
     private var pairCache: TeXPairs?
     private var tracking: NSTrackingArea?
     private var hovered: TeXPairs.Pair?
@@ -256,11 +258,13 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         let sel = selection ?? NSRange(location: 0, length: 0)
         let ns = text as NSString
         var replaced: NSRange?
+        var inserted: String?
         if switched {
             textStorage?.setAttributedString(NSAttributedString(string: text, attributes: standard))
         } else {
             let (r, s) = Self.diff(string as NSString, ns)
             replaced = r
+            inserted = s
             textStorage?.replaceCharacters(in: r, with: NSAttributedString(string: s, attributes: standard))
         }
         modelText = text
@@ -268,8 +272,8 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         isEditable = !id.isEmpty && project?.canEdit == true
         let n = min(sel.location, ns.length)
         setSelectedRange(NSRange(location: n, length: min(sel.length, ns.length - n)))
-        indexLines(replacing: replaced)
-        highlight()
+        indexLines(replacing: replaced, inserted: inserted)
+        highlight(change: replaced.map { NSRange(location: $0.location, length: inserted?.utf16.count ?? 0) })
         layoutManager?.ensureLayout(for: textContainer!)
         let target = switched ? (project?.scrollPositions[id] ?? .zero) : origin
         restore(target)
@@ -328,15 +332,8 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         guard project.activeText.utf8.elementsEqual(text.utf8) else { return }
         rememberUndo(start: r.location, inserted: s, removed: removed, displaced: displaced)
         typingAttributes = standard
-        indexLines(replacing: r)
-        if new.length > 80000 {
-            decorationTimer?.cancel()
-            let t = DispatchWorkItem { [weak self] in self?.highlight() }
-            decorationTimer = t
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: t)
-        } else {
-            highlight()
-        }
+        indexLines(replacing: r, inserted: s)
+        highlight(change: NSRange(location: r.location, length: s.utf16.count))
         project.cursorChanged(selectedRange())
         DispatchQueue.main.async { [weak project] in project?.flushDeferred() }
     }
@@ -509,8 +506,8 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         modelText = plan.result
         typingAttributes = standard
         indexLines(replacing: NSUnionRange(first.range, last.range))
-        decorationTimer?.cancel()
-        highlight()
+        let changed = NSUnionRange(first.range, last.range)
+        highlight(change: NSRange(location: changed.location, length: changed.length + offset))
         didChangeText()
         let caret = NSRange(location: cursor, length: 0)
         setSelectedRange(caret)
@@ -679,21 +676,66 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
         return row(containing: chars.location)..<(row(containing: NSMaxRange(chars)) + 1)
     }
-    private func indexLines(replacing range: NSRange?) {
+    private func indexLines(replacing range: NSRange?, inserted: String? = nil) {
         hovered = nil
         pairCache = nil
+        pairRevision += 1
+        pairWork?.cancel()
+        pairWork = nil
         let changed =
             authorRuler?.enabled == true
             ? range.map { row(containing: $0.location)...row(containing: NSMaxRange($0)) } : nil
-        starts = [0]
-        for (i, c) in modelText.utf16.enumerated() where c == 10 { starts.append(i + 1) }
+        if let range, let inserted {
+            let first = row(containing: range.location)
+            let last = row(containing: NSMaxRange(range))
+            let delta = inserted.utf16.count - range.length
+            var next = Array(starts[...first])
+            for (i, c) in inserted.utf16.enumerated() where c == 10 {
+                next.append(range.location + i + 1)
+            }
+            for offset in starts.dropFirst(last + 1) { next.append(offset + delta) }
+            starts = next
+        } else {
+            starts = [0]
+            for (i, c) in modelText.utf16.enumerated() where c == 10 { starts.append(i + 1) }
+        }
         authorRuler?.textChanged(rows: changed)
         needsDisplay = true
     }
-    private func highlight() {
+    private func highlight(change: NSRange? = nil) {
         guard let layout = layoutManager else { return }
-        _ = pairs
-        let range = NSRange(location: 0, length: (modelText as NSString).length)
+        let text = modelText as NSString
+        if change != nil, text.length > 80000 {
+            // Matching can cross the entire document. Compute it from an
+            // immutable revision. A synchronous Vim command can still ask
+            // for the current pairs before this task finishes.
+            let version = pairRevision
+            let snapshot = modelText
+            let work = DispatchWorkItem { [weak self] in
+                let result = TeXPairs(snapshot)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.pairRevision == version else { return }
+                    self.pairCache = result
+                    self.pairWork = nil
+                    self.needsDisplay = true
+                }
+            }
+            pairWork = work
+            pairQueue.async(execute: work)
+        } else {
+            _ = pairs
+        }
+        // All syntax rules above are line-local. TextKit moves temporary
+        // attributes along with the untouched text. Recolor both sides of
+        // a split/join and every complete line between them.
+        let range: NSRange
+        if let change, NSMaxRange(change) <= text.length {
+            let start = max(0, change.location - 1)
+            let end = min(text.length, NSMaxRange(change) + 1)
+            range = text.lineRange(for: NSRange(location: start, length: end - start))
+        } else {
+            range = NSRange(location: 0, length: text.length)
+        }
         layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
         if range.length == 0 { return }
         for rule in Self.rules {

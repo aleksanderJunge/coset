@@ -1,4 +1,5 @@
 import AppKit
+import CosetTypeset
 import PDFKit
 import SwiftUI
 
@@ -34,7 +35,11 @@ final class Project: ObservableObject {
     private(set) var replica = Replica()
     private(set) var undoPositions = UndoPositions()
     let service: ServiceClient
-    private(set) var typesetter = Typesetter()
+    private static func makeTypesetter() -> Typesetter {
+        let worker = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/coset-tex")
+        return Typesetter(pageEngine: worker, assetDigest: { $0.cosetHash })
+    }
+    private(set) var typesetter = Project.makeTypesetter()
     let vimStatus = VimStatus()
     private(set) lazy var vimMarks = VimMarks(defaults: defaults, projectKey: draftKey)
     let git: GitController
@@ -48,16 +53,25 @@ final class Project: ObservableObject {
     private var presencePending = false
     private var deferred: [JSON] = []
     private var deferredWork: DispatchWorkItem?
-    private var foldersChanged: DispatchWorkItem?
+    private let indexQueue = DispatchQueue(label: "studio.coset.outline", qos: .utility)
+    private var indexWork: DispatchWorkItem?
+    private var indexRevision = 0
     private var typesetWork: DispatchWorkItem?
     private enum HeldPreview { case local, incoming }
     private var heldPreview: HeldPreview?
     private var heartbeat: Timer?
     private var buildTiming = BuildTiming()
+    private var lastLocalTyping = -Double.infinity
     private var syncIssue = ""
     @Published private var journalIssue = ""
     private var buildSerial = 0
     private var latestApplied = 0
+    // These track unscheduled source edits too. An older full PDF must
+    // never paint over a newer visible page while a writer is typing.
+    private(set) var pageVersion = 0
+    private(set) var pdfVersion = 0
+    @Published var pageMilliseconds: Int?
+    private var paper: PaperStack? { preview?.superview as? PaperStack }
     private var verifiedPDF: Data?
     private(set) var exporting = false
     private var assetRetries = 0
@@ -246,10 +260,11 @@ final class Project: ObservableObject {
         }
         editor?.vim.reset()
         closed = true
+        resetPages()
         heartbeat?.invalidate()
         heartbeat = nil
         typesetWork?.cancel()
-        foldersChanged?.cancel()
+        cancelIndex()
         gitRefresh?.cancel()
         deferredWork?.cancel()
         histories.values.forEach { $0.removeAllActions() }
@@ -522,16 +537,20 @@ final class Project: ObservableObject {
 
     func typed(range: NSRange, replacement: String, fullText: String) {
         guard let current = active, current.isSource else { return }
+        let deleting = range.length >= 32 && replacement.isEmpty
+        let started = beginPageEdit(file: current.id, text: fullText, removingPassage: deleting)
         do {
             try change([
                 "op": "edit", "id": current.id, "start": range.location, "delete": range.length,
                 "text": replacement,
             ])
             sources[current.id] = fullText
-            queueBuild(removingPassage: range.length >= 32 && replacement.isEmpty)
+            queueBuild(removingPassage: deleting, startedPage: started)
             scheduleIndex()
             redrawPeers()
         } catch {
+            pageVersion += 1
+            paper?.surface.committed(nil)
             self.error(error)
             editor?.display(id: activeID, text: activeText, selection: nil)
         }
@@ -543,9 +562,16 @@ final class Project: ObservableObject {
         let changes: [JSON] = edits.map {
             ["start": $0.range.location, "delete": $0.range.length, "text": $0.text]
         }
-        try change(["op": "batchEdit", "id": file, "edits": changes])
+        let started = beginPageEdit(file: file, text: fullText)
+        do {
+            try change(["op": "batchEdit", "id": file, "edits": changes])
+        } catch {
+            pageVersion += 1
+            paper?.surface.committed(nil)
+            throw error
+        }
         sources[file] = fullText
-        queueBuild()
+        queueBuild(startedPage: started)
         scheduleIndex()
         redrawPeers()
     }
@@ -602,6 +628,7 @@ final class Project: ObservableObject {
     }
     func setMaster(_ file: ProjectFile) {
         guard file.isTeX else { return }
+        resetPages()
         masterID = file.id
         defaults.set(file.path, forKey: draftKey + ".master")
         lastPDF = nil
@@ -785,7 +812,7 @@ extension Project {
         deferredWork?.cancel()
         deferredWork = nil
         deferred.removeAll()
-        foldersChanged?.cancel()
+        cancelIndex()
         gitRefresh?.cancel()
         cancelBuildTimer()
         buildSerial += 1
@@ -793,7 +820,8 @@ extension Project {
         building = false
         assetRetries = 0
         typesetter.close {}
-        typesetter = Typesetter()
+        resetPages()
+        typesetter = Self.makeTypesetter()
         result = nil
         lastPDF = nil
         verifiedPDF = nil
@@ -827,10 +855,17 @@ extension Project {
     func cursorChanged(_ range: NSRange) {
         let text = activeText as NSString
         let n = min(text.length, range.location)
-        let prefix = text.substring(to: n)
-        let l = prefix.utf8.lazy.filter { $0 == 10 }.count + 1
+        let l: Int
+        if let editor, editor.fileID == activeID {
+            l = editor.row(containing: n) + 1
+        } else {
+            l = text.substring(to: n).utf8.lazy.filter { $0 == 10 }.count + 1
+        }
         let start = text.lineRange(for: NSRange(location: n, length: 0)).location
-        if line != l { line = l }
+        if line != l {
+            line = l
+            if live, !closed { typesetter.anticipate(typesetFocus) }
+        }
         let col = n - start + 1
         if column != col { column = col }
         if presencePending { return }
@@ -838,6 +873,7 @@ extension Project {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
             self?.presencePending = false
             self?.announce()
+            if let self, self.live, !self.closed { self.typesetter.anticipate(self.typesetFocus) }
         }
     }
     func announce() {
@@ -892,10 +928,21 @@ extension Project {
     }
 
     // MARK: Live typesetting, log and source navigation
+    private func resetPages() {
+        pageVersion += 1
+        paper?.surface.clear()
+        if pageMilliseconds != nil { pageMilliseconds = nil }
+    }
     func toggleLive() {
         live.toggle()
         defaults.set(live, forKey: projectKey + ".live")
-        if live { build() } else { cancelBuildTimer() }
+        if live {
+            build()
+        } else {
+            resetPages()
+            cancelBuildTimer()
+            typesetter.anticipate(nil)
+        }
     }
     private func cancelBuildTimer() {
         typesetWork?.cancel()
@@ -919,8 +966,21 @@ extension Project {
         cancelBuildTimer()
         queueBuild(incoming: incoming)
     }
-    func queueBuild(incoming: Bool = false, removingPassage: Bool = false) {
+    /// Begin rendering the immutable proposed text while the main thread
+    /// journals the edit. Publication waits on the main queue and checks
+    /// this exact version. A rejected edit invalidates it synchronously.
+    private func beginPageEdit(file: String, text: String, removingPassage: Bool = false) -> Bool {
+        pageVersion += 1
+        guard live, !closed, !removingPassage, lastPDF != nil, layout != .source, let paper,
+            !shouldHoldPreview(incoming: false)
+        else { return false }
+        return paper.surface.request(self, in: paper, proposed: (file, text))
+    }
+
+    func queueBuild(incoming: Bool = false, removingPassage: Bool = false, startedPage: Bool? = nil) {
+        if startedPage == nil { pageVersion += 1 }
         guard master != nil else {
+            resetPages()
             cancelBuildTimer()
             lastPDF = nil
             verifiedPDF = nil
@@ -933,6 +993,7 @@ extension Project {
             return
         }
         if shouldHoldPreview(incoming: incoming) {
+            paper?.surface.committed(nil)
             guard heldPreview == nil else { return }
             cancelBuildTimer()
             heldPreview = incoming ? .incoming : .local
@@ -946,7 +1007,21 @@ extension Project {
             return
         }
         if heldPreview != nil { cancelBuildTimer() }
-        guard let delay = buildTiming.delay(remote: incoming && lastPDF != nil, removingPassage: removingPassage)
+        var renderingPage = startedPage ?? false
+        if startedPage == nil, !incoming, !removingPassage, lastPDF != nil, let paper, layout != .source {
+            renderingPage = paper.surface.request(self, in: paper)
+        }
+        if !renderingPage, pageMilliseconds != nil { pageMilliseconds = nil }
+        paper?.surface.committed(renderingPage ? pageVersion : nil)
+        let now = ProcessInfo.processInfo.systemUptime
+        let isolated = !incoming && now - lastLocalTyping > 0.35
+        if !incoming { lastLocalTyping = now }
+        guard
+            let delay = buildTiming.delay(
+                remote: incoming && lastPDF != nil, removingPassage: removingPassage,
+                warm: typesetter.isReadyForPreview, busy: building,
+                page: renderingPage && typesetter.preparedPages != nil,
+                resumeNow: isolated && renderingPage && typesetter.canResumeDocument, now: now)
         else { return }
         if delay <= 0 {
             build()
@@ -964,17 +1039,28 @@ extension Project {
         typesetWork = op
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: op)
     }
-    func buildInput(full: Bool) -> BuildInput? {
+    private var typesetFocus: TypesetFocus? {
+        guard live, let active, active.isTeX else { return nil }
+        return TypesetFocus(path: active.path, line: line)
+    }
+    func buildInput(full: Bool, proposed: (file: String, text: String)? = nil) -> BuildInput? {
         guard let master else { return nil }
         var source = [String: Data]()
         var assets = [String: String]()
         for f in files {
-            if f.isSource { source[f.path] = Data((sources[f.id] ?? "").utf8) } else { assets[f.path] = f.asset }
+            if f.isSource {
+                let text = proposed.flatMap { $0.file == f.id ? $0.text : nil } ?? sources[f.id] ?? ""
+                source[f.path] = Data(text.utf8)
+            } else {
+                assets[f.path] = f.asset
+            }
         }
         return BuildInput(root: root, master: master.path, source: source, assets: assets, full: full)
     }
     func build(full: Bool = false) {
         guard !closed else { return }
+        if full { resetPages() }
+        let version = pageVersion
         cancelBuildTimer()
         guard let input = buildInput(full: full) else {
             if ready { notify("Add a .tex file to start typesetting") }
@@ -983,7 +1069,7 @@ extension Project {
         building = true
         buildSerial += 1
         let serial = buildSerial
-        typesetter.submit(input) { [weak self] result in
+        typesetter.submit(input, focus: typesetFocus) { [weak self] result in
             guard let self, !self.closed, self.master?.path == input.master else { return }
             if serial == self.buildSerial { self.building = false }
             guard serial >= self.latestApplied else { return }
@@ -1000,9 +1086,15 @@ extension Project {
             self.assetRetries = 0
             self.result = result
             if let pdf = result.pdf {
-                if result.previewDuration == nil || self.latestApplied != serial { self.lastPDF = pdf }
+                if result.previewDuration == nil || self.latestApplied != serial {
+                    self.pdfVersion = version
+                    self.lastPDF = pdf
+                }
                 if !result.accelerated { self.verifiedPDF = pdf }
                 self.latestApplied = serial
+            } else if version == self.pageVersion {
+                self.paper?.surface.clear()
+                self.pageMilliseconds = nil
             }
             self.editor?.needsDisplay = true
         }
@@ -1064,7 +1156,7 @@ extension Project {
                         if let fallback {
                             data = fallback
                         } else {
-                            let clean = Typesetter().build(input)
+                            let clean = Typesetter(assetDigest: { $0.cosetHash }).build(input)
                             guard let pdf = clean.pdf else {
                                 throw CosetError(
                                     "Export failed. " + (clean.problems.first?.message ?? "No PDF was produced."))
@@ -1090,24 +1182,46 @@ extension Project {
     }
 
     // MARK: Source index
-    private func scheduleIndex() {
-        foldersChanged?.cancel()
-        let op = DispatchWorkItem { [weak self] in self?.updateIndex() }
-        foldersChanged = op
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.19, execute: op)
+    private func cancelIndex() {
+        indexRevision += 1
+        indexWork?.cancel()
+        indexWork = nil
     }
-    func updateIndex() {
-        words = activeText.split(whereSeparator: \.isWhitespace).count
+    private func updateIndex() { scheduleIndex(after: 0) }
+    private func scheduleIndex(after delay: TimeInterval = 0.19) {
+        cancelIndex()
+        let revision = indexRevision
+        let text = activeText
+        let snapshot = sources
+        let order = files.filter { $0.id == masterID } + files.filter { $0.id != masterID }
+        let work = DispatchWorkItem { [weak self] in
+            let count = text.split(whereSeparator: \.isWhitespace).count
+            let locations = Self.headings(in: order, sources: snapshot)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.indexRevision == revision, !self.closed else { return }
+                self.indexWork = nil
+                if self.words != count { self.words = count }
+                if self.outline != locations { self.outline = locations }
+                if !self.search.isEmpty { self.searchAll() }
+            }
+        }
+        indexWork = work
+        indexQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    private static func headings(in order: [ProjectFile], sources: [String: String]) -> [Location] {
         let pattern =
             #"(?m)^[ \t]*\\(title|chapter|part|section|subsection|subsubsection)\*?(?:\[[^\]\n]*\])?\{([^}\n]+)\}"#
         let regex = try! NSRegularExpression(pattern: pattern)
         var locations = [Location]()
-        let order = files.filter { $0.id == masterID } + files.filter { $0.id != masterID }
         for f in order where f.isTeX {
             let str = sources[f.id] ?? ""
             let ns = str as NSString
+            var line = 1
+            var offset = 0
             for m in regex.matches(in: str, range: NSRange(location: 0, length: ns.length)) {
-                let line = ns.substring(to: m.range.location).utf8.lazy.filter { $0 == 10 }.count + 1
+                let gap = NSRange(location: offset, length: m.range.location - offset)
+                line += ns.substring(with: gap).utf8.lazy.filter { $0 == 10 }.count
+                offset = m.range.location
                 let kind = ns.substring(with: m.range(at: 1))
                 locations.append(
                     Location(
@@ -1117,8 +1231,7 @@ extension Project {
                     ))
             }
         }
-        if outline != locations { outline = locations }
-        if !search.isEmpty { searchAll() }
+        return locations
     }
     func searchAll() {
         guard !search.isEmpty else {

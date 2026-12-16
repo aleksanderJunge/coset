@@ -83,6 +83,7 @@ extension QA {
     }
     @MainActor static func testLibrary() async throws {
         let app = CosetApp.shared
+        try checkIncrementalColor()
         try await checkPaperStack()
         let library = ProjectLibrary.shared
         guard let w = app.libraryWindow, let key = readLine(), let keyB = readLine(),
@@ -160,13 +161,39 @@ extension QA {
         logPosition(alice, "First render")
         try require(alice.files.count == 5, "Project should include the graphic and bibliography")
         let head = writer.string
+        let phrase = (head as NSString).range(of: "a positive integer")
+        let native = FileManager.default.isExecutableFile(
+            atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/coset-tex").path)
+        if native {
+            writer.setSelectedRange(NSRange(location: phrase.location, length: 0))
+            alice.cursorChanged(writer.selectedRange())
+            try await wait("native page checkpoint") { alice.typesetter.preparedPages?.contains(1) == true }
+        }
         try await Task.sleep(nanoseconds: 1_600_000_000)
-        writer.replace((head as NSString).range(of: "a positive integer"), with: "a natural number")
+        let priorPDF = alice.preview?.displayed
+        writer.replace(phrase, with: "a natural number")
+        if native {
+            guard let paper = alice.preview?.superview as? PaperStack else { throw CosetError("Missing surface") }
+            try await wait("live page") { paper.surface.presentations > 0 }
+            let frame = paper.surface.lastFrame.flatMap { PDFDocument(data: $0.pdf) }
+            try require(
+                frame?.page(at: 0)?.string?.contains("a natural number") == true
+                    && !paper.surface.lastTiles.isEmpty && alice.pageCount == 2
+                    && paper.surface.documentAtPresentation == priorPDF,
+                "A temporary page was stale or became the full document")
+            output("PASS  Live page rendered separately in \(alice.pageMilliseconds ?? -1) ms")
+        }
         try await wait("verified preview") {
             alice.result?.previewDuration != nil
                 && (alice.preview?.document?.page(at: 0)?.string ?? "").contains("a natural number")
         }
         output("PASS  Fast preview at \(alice.result?.previewDuration ?? -1) ms and regular verification")
+        if native, let stack = alice.preview?.superview as? PaperStack {
+            try require(stack.surface.version == -1, "An old edit covered the settled PDF")
+            stack.front.magnify(1.05)
+            try await wait("remove stationary raster after zoom") { stack.subviews.count == 1 }
+            stack.front.fit()
+        }
         let undo = NSMenuItem()
         undo.representedObject = "undo"
         if alice.window?.firstResponder === writer {
@@ -533,11 +560,15 @@ extension QA {
         let viewA = alice.$lastPDF.sink { inspect($0, "local") }
         let viewB = bob.$lastPDF.sink { inspect($0, "coauthor") }
         writer.setSelectedRange(NSRange(location: at + 2, length: 0))
+        let liveEdits = (alice.preview?.superview as? PaperStack)?.surface.presentations
         press("Vc")
         try require(writer.vim.mode == .insert && !writer.string.contains(old), "Vim did not change a line")
         try await wait("coauthor receives the change immediately") { guest.string == writer.string }
         // Wait longer than both preview debounce intervals, then paste and :w.
         try await Task.sleep(nanoseconds: 1_450_000_000)
+        try require(
+            liveEdits == (alice.preview?.superview as? PaperStack)?.surface.presentations,
+            "The live worker exposed a half-finished Vim replacement")
         output(
             "INFO  Vim Vc before paste, visible paragraph on writer \(shows(alice,"Yellow")), peer \(shows(bob,"Yellow"))"
         )
@@ -583,6 +614,32 @@ extension QA {
         output("PASS  Vim change, delayed paste, :w, undo, external replacement and actual deletion in both PDFs")
     }
 
+    @MainActor static func checkIncrementalColor() throws {
+        let project = Project(root: CosetApp.shared.home.appendingPathComponent("Source timing checks"))
+        let a = SourceView.make(project)
+        let b = SourceView.make(project)
+        let view = a.documentView as! SourceView
+        let fresh = b.documentView as! SourceView
+        let top = "\\section{Maps}\n% a comment\nBefore $x$.\n"
+        let bottom = "\n\\begin{proof}\nBy \\ref{lemma}.\n\\end{proof}\n"
+        for (i, middle) in ["Text", "Text $a+b$.", "Text\n$a+b$.", "% Text\n$a+b$.", "α🎼\r\n$z$", "", "\n"]
+            .enumerated()
+        {
+            let source = top + middle + bottom
+            view.display(id: "test", text: source, selection: nil)
+            fresh.display(id: "test-\(i)", text: source, selection: nil)
+            try require(view.starts == fresh.starts, "Line offsets diverged on edit \(i)")
+            for n in 0..<source.utf16.count {
+                func color(_ v: SourceView) -> NSColor? {
+                    v.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: n, effectiveRange: nil)
+                        as? NSColor
+                }
+                try require(color(view) == color(fresh), "Syntax color diverged on edit \(i) at \(n)")
+            }
+        }
+        output("PASS  Incremental syntax, comments, Unicode and line starts agree with a fresh layout")
+    }
+
     @MainActor static func checkPaperStack() async throws {
         var timing = BuildTiming()
         try require(timing.delay(remote: true, now: 0) == 0.62, "Remote build started too quickly")
@@ -595,6 +652,18 @@ extension QA {
         try require(
             timing.delay(remote: false, removingPassage: true, now: 1) == 0.62, "No grace for delete and paste")
         try require(timing.delay(remote: false, now: 1.2) == 0.095, "Paste did not release the deferred deletion")
+        timing = BuildTiming()
+        try require(timing.delay(remote: false, warm: true, now: 1)! < 0.01, "Warm worker was left idle")
+        try require(timing.delay(remote: false, warm: true, busy: true, now: 1.2) == 0, "Busy build starved")
+        timing = BuildTiming()
+        try require(timing.delay(remote: true, warm: true, now: 1) == 0.62, "Warm cache split a remote edit")
+        timing = BuildTiming()
+        try require(timing.delay(remote: false, warm: true, page: true, now: 1) == 0.15, "No full build after a pause")
+        try require(timing.delay(remote: false, warm: true, page: true, now: 2) == 0, "Full build starved behind pages")
+        timing = BuildTiming()
+        try require(
+            timing.delay(remote: false, warm: true, page: true, resumeNow: true, now: 1) == 0.02,
+            "A verified idle checkpoint should start the full document promptly")
         var coverage = PaperTiles()
         let id = ObjectIdentifier(NSApp!)
         let region = CGRect(x: 0, y: 0, width: 400, height: 400)

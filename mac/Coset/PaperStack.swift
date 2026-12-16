@@ -47,6 +47,8 @@ final class PaperStack: NSView {
     private weak var project: Project?
     private(set) var front = PaperView()
     private(set) var staging: PaperView?
+    let surface = PageSurface()
+    private var stagingVersion = 0
     private var position: PaperView.Reading?
     private var queued: Data?
     private var tiles = PaperTiles()
@@ -74,11 +76,15 @@ final class PaperStack: NSView {
     }
     func update(_ data: Data?) {
         guard let data else {
+            surface.clear()
             discard()
             front.replace(nil)
             return
         }
+        let version = project?.pdfVersion ?? 0
+        guard version >= surface.version else { return }
         if data == front.displayed {
+            if surface.version >= 0 { surface.clear() }
             if staging != nil { discard() }
             return
         }
@@ -87,6 +93,7 @@ final class PaperStack: NSView {
             return
         }
         guard front.document != nil, window != nil, bounds.width > 1, bounds.height > 1 else {
+            surface.clear()
             front.replace(data)
             return
         }
@@ -94,6 +101,7 @@ final class PaperStack: NSView {
         next.configure(nil)
         attach(next)
         staging = next
+        stagingVersion = version
         let reading = front.reading
         position = reading
         next.tileDrawn = { [weak self, weak next] id, area, scale in
@@ -137,7 +145,8 @@ final class PaperStack: NSView {
             self.present(next, timeout: false)
         }
         check = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
+        let fps = max(60, window?.screen?.maximumFramesPerSecond ?? 60)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / Double(fps), execute: work)
     }
     private func drawn(_ view: PaperView) -> Bool {
         let pages = view.visiblePages
@@ -149,6 +158,12 @@ final class PaperStack: NSView {
     }
     private func present(_ next: PaperView, timeout: Bool) {
         guard staging === next else { return }
+        if surface.version > stagingVersion {
+            let latest = queued
+            discard()
+            if let latest { update(latest) }
+            return
+        }
         let current = front.reading
         if current != position {
             align(next, to: current)
@@ -165,6 +180,7 @@ final class PaperStack: NSView {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             context.allowsImplicitAnimation = false
+            surface.willSwap()
             next.copySelection(from: old)
             old.project = nil
             next.project = project
@@ -173,6 +189,7 @@ final class PaperStack: NSView {
             staging = nil
             next.tileDrawn = nil
             old.removeFromSuperview()
+            surface.didSwap(in: self, version: stagingVersion)
             if hadFocus { window?.makeFirstResponder(next) }
         }
         discard()

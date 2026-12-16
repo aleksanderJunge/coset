@@ -1,5 +1,7 @@
 import Foundation
 
+@testable import CosetTypeset
+
 @main
 struct NativeSmoke {
     static func main() {
@@ -28,7 +30,7 @@ struct NativeSmoke {
         let paths = ["main.tex", "preamble.tex", "references.bib", "sections/counting.tex"]
         var source = [String: Data]()
         for path in paths { source[path] = try Data(contentsOf: directory.appendingPathComponent(path)) }
-        let tool = Typesetter()
+        let tool = Typesetter(assetDigest: { $0.cosetHash })
         let hash = try Data(contentsOf: directory.appendingPathComponent("figures/cosets.pdf")).cosetHash
         func snapshot(_ clean: Bool = false) -> BuildInput {
             BuildInput(

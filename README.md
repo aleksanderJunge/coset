@@ -45,6 +45,8 @@ Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Esca
 
 **Example Paper** opens a short chapter on cosets and index. In the live preview, Coset keeps the current page visible while rendering its replacement and batches rapid changes from coauthors. Vim’s change operator keeps the last PDF visible while it waits for replacement text. The source still syncs immediately.
 
+With **Live** on, let the first build finish, then type in a paragraph you can see in the preview. Coset can resume TeX near the cursor and redraw the visible pages while the complete document finishes in the background. **Page** in the status bar shows the time from the page request through drawing. Changing the preamble, moving to another file or using a different TeX distribution can require a regular build. Search and SyncTeX use the complete document. Export starts a fresh build with MacTeX.
+
 ## Project History
 
 Upgrading from 0.4? Choose **Coset → Check for Updates** and reopen the same project folder. Writers can update independently. Use 0.5 or later on each Mac that needs live branches or line authors.
@@ -84,7 +86,7 @@ The status bar shows pending uploads while paused or offline. **People** shows t
 
 - Use a separate folder per writer. Before opening it, put local exclusions in `.cosetignore` using Git-style patterns. The [file policy](engine/src/paths.rs) includes several source formats in addition to TeX, plus images, PDFs and fonts. Dotfiles, `.git` and common build directories are excluded. Excluding a file later cannot remove past versions from the history.
 - The import limits are 4 MiB per UTF-8 source and 24 MiB per asset. Avoid another file sync service on the same folder. See **Settings → Show Recovered Files** for local recovery copies.
-- Command-click source or PDF to jump between them. The preview reuses temporary output, checks compatible preamble caches against ordinary builds, and keeps the last successful PDF during errors. Export builds a clean copy. This version supports pdfLaTeX and classic BibTeX. Shell escape is disabled.
+- Command-click source or PDF to jump between them. The [local compiler](typeset/README.md) prepares the pages before the cursor while you write. It checks previews against regular builds and keeps the last successful PDF visible during errors. Export builds a clean copy. This version supports pdfLaTeX and classic BibTeX. Shell escape is disabled.
 
 ### Live branches
 
@@ -112,11 +114,15 @@ scripts/build.sh
 open .build/Local/Coset.app
 ```
 
-For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.5.0 COSET_NIGHTLY_BUILD=9 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
+For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.6.0 COSET_NIGHTLY_BUILD=11 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
 
 The local build uses the host architecture and disables the production update feed. The build downloads the pinned Sparkle framework and checks its SHA-256 digest. Cargo dependencies are locked. The Swift build was tested with Swift 6.3 in Swift 5 language mode.
 
-Run the full checks with `scripts/check.sh`. They cover the Rust engine, closed account service, native UI, offline replay, Git and automatic updates.
+The [typesetting backend](typeset/README.md) is a standalone Swift package. To measure edit latency on a generated research paper, run `swift run --package-path typeset -c release coset-bench`. Add `--no-read-ahead` for a comparison.
+
+The distributed Mac app includes the [native page worker](typeset/Native/README.md). To include it in a local build, run `typeset/Native/build.sh`, then `COSET_PAGE_ENGINE=1 scripts/build.sh`. MacTeX supplies the format, fonts and packages. For a command-line measurement, run `swift run --package-path typeset -c release coset-bench --pages`. The matching [standalone source package](https://github.com/petitnau/coset/releases/latest/download/CosetTypeset-source.zip) includes the TeX Live source archive for an offline worker build.
+
+Run the full checks with `scripts/check.sh`. They cover the Rust engine, compiler, closed account service, native UI, offline replay, Git and automatic updates. The compiler tests use Swift Testing in Swift 6.
 
 The integration tests use temporary projects and loopback networking. Native PDF checks need MacTeX. Install GnuPG to include the [encrypted server recovery drill](docs/Recovery.md). Set `COSET_TEST_OLD_HELPER` to an absolute path to a 0.4 helper built with `--features loopback-tests` to include mixed-version tests. The updater test uses a disposable app and test signing key. See the [release procedure](docs/Architecture.md#mac-releases) for universal distribution.
 

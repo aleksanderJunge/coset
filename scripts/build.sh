@@ -60,14 +60,29 @@ if [[ "$id" == studio.coset.nightly ]]; then
 fi
 ditto "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle.framework"
 cp "$sparkle/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"
-cp .build/Coset.icns .build/MenuTemplate.png docs/ThirdParty.txt mac/Resources/* "$app/Resources/"
+typeset=typeset/Sources/CosetTypeset
+cp .build/Coset.icns .build/MenuTemplate.png docs/ThirdParty.txt "$typeset/Typeset.sb" "$app/Resources/"
+# Opt in explicitly. A checkout without the separate native worker still
+# builds the normal MacTeX-backed app and never downloads TeX during a build.
+if [[ "${COSET_PAGE_ENGINE:-0}" == 1 ]]; then
+    engine=typeset/.build/native
+    lipo "$engine/coset-tex" -verify_arch arm64 x86_64
+    cp "$engine/coset-tex" "$app/Helpers/"
+    cp "$typeset/Pages.sb" "$app/Resources/"
+    ditto "$engine/Notices" "$app/Resources/TeX-Notices"
+    codesign --force --sign - "$app/Helpers/coset-tex"
+fi
 ditto demo "$app/Resources/Example"
 archs=("$(uname -m)")
 if [[ "$id" == studio.coset.editor || "$id" == studio.coset.nightly ]]; then
     archs=(arm64 x86_64)
     # Keep local paths out of distributed panic locations.
-    export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
-    export CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
+    localpaths="--remap-path-prefix=$HOME=~"
+    # Cargo splits target flags on whitespace. Only add the more specific
+    # remapping when it can be passed intact. The last matching prefix wins.
+    if [[ "$PWD" != *[[:space:]]* ]]; then localpaths+=" --remap-path-prefix=$PWD=."; fi
+    export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-} $localpaths"
+    export CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS:-} $localpaths"
 fi
 for arch in "${archs[@]}"; do
     rustarch=$arch
@@ -85,7 +100,17 @@ for arch in "${archs[@]}"; do
     dir="$stage/$arch"
     mkdir -p "$dir"
     common=(-parse-as-library -swift-version 5 -target "$arch-apple-macos14.0" -module-cache-path .build/modules -file-prefix-map "$HOME=~")
+    # Compile the same standalone module for both architectures without
+    # embedding a second runtime or shipping a separate resource bundle.
+    module="$build/Typeset/$arch"
+    mkdir -p "$module"
+    testflags=()
+    if [[ "$id" == studio.coset.checks ]]; then testflags+=(-enable-testing -D COSET_QA); fi
+    swiftc "${common[@]}" -O -whole-module-optimization ${testflags[@]+"${testflags[@]}"} \
+        -module-name CosetTypeset -emit-module -emit-module-path "$module/CosetTypeset.swiftmodule" \
+        -emit-library -static "$typeset"/*.swift -o "$module/libCosetTypeset.a"
     swiftc "${common[@]}" "${swiftflags[@]}" -import-objc-header mac/Bridge.h -L "$rust" -lcoset_core \
+        -I "$module" -L "$module" -lCosetTypeset \
         -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
         mac/Coset/*.swift ${more[@]+"${more[@]}"} -o "$dir/Coset"
     swiftc "${common[@]}" "${swiftflags[@]}" mac/Status.swift -o "$dir/CosetStatus"

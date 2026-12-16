@@ -115,9 +115,18 @@ final class PaperView: PDFView {
         guard data != displayed else { return }
         guard let data, let doc = PDFDocument(data: data), doc.pageCount > 0 else {
             if data == nil {
+                let retiring = document
                 document = nil
                 displayed = nil
                 report()
+                // PDFKit's outstanding tiles hold their document weakly.
+                // Clear the view immediately, but keep the owner alive
+                // while the last display transactions drain on a reset.
+                if let retiring {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        withExtendedLifetime(retiring) {}
+                    }
+                }
             }
             return
         }
@@ -175,6 +184,7 @@ final class PaperView: PDFView {
         }) { flash.removeFromSuperview() }
     }
     override func mouseDown(with event: NSEvent) {
+        (superview as? PaperStack)?.surface.clear()
         let whereInView = convert(event.locationInWindow, from: nil)
         if let project, event.modifierFlags.contains(.command) || event.clickCount == 2,
             let page = page(for: whereInView, nearest: false), let index = document?.index(for: page)

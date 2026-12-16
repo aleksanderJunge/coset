@@ -1,4 +1,5 @@
 import AppKit
+import CosetTypeset
 import SwiftUI
 
 struct Workspace: View {
@@ -339,6 +340,8 @@ struct BottomBar: View {
                             Image(systemName: r.pdf == nil ? "xmark.circle.fill" : "exclamationmark.triangle")
                                 .foregroundStyle(Paint.orange)
                             Text("\(r.problems.count) \(r.pdf==nil ? "errors":"warnings")")
+                        } else if let elapsed = p.pageMilliseconds {
+                            Text("·  Page \(elapsed) ms").monospacedDigit()
                         } else {
                             Text("·  \(r.elapsed) ms").monospacedDigit()
                         }
