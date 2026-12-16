@@ -14,10 +14,10 @@ enum Application {
     }
     static func main() {
         signal(SIGPIPE, SIG_IGN)
-        if CommandLine.arguments.dropFirst().first == "--store-relay-key" {
+        if CommandLine.arguments.dropFirst().first == "--store-activation-key" {
             do {
-                try RelayAccess.provision()
-                print("Coset relay credential verified in the login Keychain.")
+                try AccountStore.provision()
+                print("Coset activation is ready in the login Keychain.")
                 exit(0)
             } catch {
                 fputs(error.localizedDescription + "\n", stderr)
@@ -59,10 +59,6 @@ final class ProjectWindow: NSWindowController, NSWindowDelegate {
         w.contentView = host
         w.center()
         w.contentView?.needsLayout = true
-        p.onOpenLocalCopy = { [weak self] code in
-            guard let self else { return }
-            CosetApp.shared.localGuest(self.project, code: code)
-        }
         p.start()
     }
     required init?(coder: NSCoder) { fatalError("No storyboard") }
@@ -77,9 +73,48 @@ final class CosetApp: NSObject, NSApplicationDelegate {
     static let shared = CosetApp()
     private(set) var windows = [ProjectWindow]()
     var current: Project? {
-        (NSApp.mainWindow?.windowController as? ProjectWindow)?.project ?? windows.last?.project
+        if let window = NSApp.mainWindow, window == libraryWindow { return nil }
+        return (NSApp.mainWindow?.windowController as? ProjectWindow)?.project ?? windows.last?.project
     }
     private var prepared = false
+    private var quitting = false
+    private(set) var libraryWindow: NSWindow?
+    @MainActor func showProjects(_ section: LibrarySection? = nil) {
+        let library = ProjectLibrary.shared
+        if let section { library.section = section }
+        library.start()
+        if libraryWindow == nil {
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 938, height: 604),
+                styleMask: [.titled, .resizable, .closable, .miniaturizable, .fullSizeContentView],
+                backing: .buffered, defer: false)
+            win.title = "Coset — Projects"
+            win.minSize = NSSize(width: 792, height: 530)
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.tabbingMode = .disallowed
+            win.isReleasedWhenClosed = false
+            win.isMovableByWindowBackground = true
+            let host = NSHostingView(rootView: LibraryView(library: library))
+            host.sizingOptions = []
+            host.safeAreaRegions = []
+            win.contentView = host
+            win.center()
+            win.setFrameAutosaveName("Coset project library")
+            libraryWindow = win
+        }
+        if Application.testing {
+            libraryWindow?.alphaValue = 0
+            libraryWindow?.ignoresMouseEvents = true
+            libraryWindow?.orderBack(nil)
+        } else {
+            libraryWindow?.makeKeyAndOrderFront(nil)
+        }
+    }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if prepared && !Application.testing { ProjectLibrary.shared.refresh() }
+    }
+
     private var pendingOpen = [URL]()
     private var guideWindow: NSWindow?
     func showGuide() {
@@ -123,6 +158,10 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         installMenus()
         Updates.shared.canRestart = { [weak self] in
             guard let self else { return false }
+            if ProjectLibrary.shared.busy {
+                self.libraryWindow?.makeKeyAndOrderFront(nil)
+                return false
+            }
             if let p = self.windows.map(\.project)
                 .first(where: {
                     $0.dirty || $0.exporting || $0.git.busy || $0.editor?.hasMarkedText() == true
@@ -142,11 +181,12 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             for url in pendingOpen { handleURL(url) }
         } else if let i = CommandLine.arguments.firstIndex(of: "--project"), i + 1 < CommandLine.arguments.count {
             handleURL(URL(fileURLWithPath: CommandLine.arguments[i + 1]))
-        } else if let last = recents.first, !CommandLine.arguments.contains("--example") {
-            open(URL(fileURLWithPath: last))
-        } else {
+        } else if CommandLine.arguments.contains("--example") {
             example()
+        } else {
+            showProjects()
         }
+        if !pendingOpen.isEmpty || !windows.isEmpty { ProjectLibrary.shared.start() }
         if !Application.testing { NSApp.activate(ignoringOtherApps: true) }
         #if COSET_QA
             QA.start()
@@ -159,7 +199,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            if let last = recents.first { open(URL(fileURLWithPath: last)) } else { example() }
+            showProjects()
         }
         return true
     }
@@ -169,12 +209,16 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         p.close { self.closing.leave() }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        quitting = true
         for w in windows { close(w.project) }
         closing.notify(queue: .main) { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func closed(_ window: ProjectWindow) { windows.removeAll { $0 === window } }
+    @MainActor func closed(_ window: ProjectWindow) {
+        windows.removeAll { $0 === window }
+        if windows.isEmpty && !quitting && !Application.testing { showProjects() }
+    }
     func example() {
         do {
             guard let example = Bundle.main.url(forResource: "Example", withExtension: nil) else {
@@ -190,10 +234,6 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         } catch { report(error) }
     }
     private func handleURL(_ url: URL) {
-        if url.scheme == "coset" {
-            joinCode(url.absoluteString)
-            return
-        }
         guard url.isFileURL else { return }
         if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             open(url)
@@ -202,21 +242,30 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         }
     }
     @discardableResult
-    func open(_ folder: URL, file: String? = nil, invite: String? = nil, alias: String? = nil) -> Project? {
+    func open(_ folder: URL, file: String? = nil, remote: WorkspaceProject? = nil, access: FolderAccess? = nil)
+        -> Project?
+    {
         let dir = folder.standardizedFileURL.resolvingSymlinksInPath()
-        guard dir.isFileURL, dir.path != "/", dir != FileManager.default.homeDirectoryForCurrentUser else {
+        guard dir.isFileURL, dir.path != "/",
+            dir.path != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        else {
             report(CosetError("Choose a project folder."))
             return nil
         }
-        if let existing = windows.first(where: { $0.project.root == dir }) {
-            existing.showWindow(nil)
+        if let existing = windows.first(where: { $0.project.root.path == dir.path }) {
+            guard access == nil else { return nil }
+            if !Application.testing {
+                existing.showWindow(nil)
+                libraryWindow?.orderOut(nil)
+            }
             if let file, let match = existing.project.byPath(file) { existing.project.select(match.id) }
             return existing.project
         }
-        let p = Project(root: dir, initialFile: file, join: invite, alias: alias)
+        let entry = remote ?? ProjectLibrary.shared.project(at: dir)
+        let p = Project(root: dir, initialFile: file, remote: entry, access: access)
         let controller = ProjectWindow(p)
         windows.append(controller)
-        if alias == nil {
+        if !Application.testing {
             var list = recents.filter { $0 != dir.path }
             list.insert(dir.path, at: 0)
             UserDefaults.standard.set(Array(list.prefix(12)), forKey: "recent")
@@ -231,6 +280,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         } else {
             controller.showWindow(nil)
             controller.window?.makeKeyAndOrderFront(nil)
+            libraryWindow?.orderOut(nil)
         }
         return p
     }
@@ -244,7 +294,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         panel.nameFieldStringValue = name
         panel.prompt = "Create"
         panel.canCreateDirectories = true
-        panel.message = "Coset will create a new folder for the project."
+        panel.message = "Choose where to keep your working folder. Coset remembers this location for offline use."
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         guard !FileManager.default.fileExists(atPath: url.path) else {
             throw CosetError("Choose a new folder name. Existing folders are never replaced.")
@@ -252,27 +302,14 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         return url
     }
-    @objc func newProject() {
+    @MainActor @objc func newProject() {
+        showProjects(.projects)
+        ProjectLibrary.shared.requestNew()
+    }
+    @objc func newLocalPaper() {
         do {
-            guard let folder = try createFolder(title: "New Project", name: "Untitled Paper") else { return }
-            let body = #"""
-                \documentclass[11pt]{article}
-                \usepackage{amsmath,graphicx}
-
-                \title{Untitled Paper}
-                \author{}
-                \date{}
-
-                \begin{document}
-                \maketitle
-
-                \section{Introduction}
-
-                Write your first paragraph here.
-
-                \end{document}
-
-                """#
+            guard let folder = try createFolder(title: "New Local Paper", name: "Untitled Paper") else { return }
+            let body = DirectoryClient.starter(name: folder.lastPathComponent)
             try body.write(to: folder.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
             open(folder)
         } catch { report(error) }
@@ -283,8 +320,9 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.folder, .plainText, UTType(filenameExtension: "tex") ?? .data]
-        panel.title = "Open Project"
-        panel.message = "Choose a project folder or its main .tex file. Files stay on this Mac until you share."
+        panel.title = "Open Local Folder"
+        panel.message =
+            "Choose an existing project folder or its main .tex file. New local folders stay on this Mac."
         panel.prompt = "Open"
         if panel.runModal() == .OK, let url = panel.url { handleURL(url) }
     }
@@ -309,50 +347,6 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             p.saveNow()
         } catch { report(error) }
     }
-    @objc func join() {
-        let alert = NSAlert()
-        alert.messageText = "Join a project"
-        alert.informativeText = "Paste a Coset invite. Only join projects from people you trust."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 390, height: 25))
-        field.placeholderString = "coset://…"
-        field.lineBreakMode = .byTruncatingMiddle
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        alert.addButton(withTitle: "Continue")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn { joinCode(field.stringValue) }
-    }
-    func joinCode(_ code: String) {
-        do {
-            let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("coset://v1/"), let encoded = trimmed.dropFirst(11).split(separator: "#").first
-            else { throw CosetError("This is not a Coset invite.") }
-            var payload = String(encoded).replacingOccurrences(of: "-", with: "+")
-                .replacingOccurrences(of: "_", with: "/")
-            while !payload.count.isMultiple(of: 4) { payload += "=" }
-            guard let data = Data(base64Encoded: payload), let endpoint = String(data: data, encoding: .utf8),
-                endpoint.hasPrefix("ws")
-            else { throw CosetError("Check the invite.") }
-            let confirm = NSAlert()
-            confirm.messageText = "Connect to this project?"
-            confirm.informativeText =
-                "Server\n\(endpoint)\n\nYou’ll download a local copy. Edits to shared files sync with everyone who has the link."
-            confirm.addButton(withTitle: "Choose Destination…")
-            confirm.addButton(withTitle: "Cancel")
-            guard confirm.runModal() == .alertFirstButtonReturn,
-                let folder = try createFolder(title: "Save Shared Project", name: "Shared Paper")
-            else { return }
-            open(folder, invite: trimmed)
-        } catch { report(error) }
-    }
-    func localGuest(_ p: Project, code: String) {
-        do {
-            let path = home.appendingPathComponent("Local Guests/\(p.name) · \(UUID().uuidString.prefix(5))")
-            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-            let guest = open(path, invite: code, alias: "Local Guest")
-            guest?.notify("Separate local replica · \(p.name)")
-        } catch { report(error) }
-    }
     func find(_ project: Project) {
         guard let editor = project.editor else { return }
         editor.window?.makeFirstResponder(editor)
@@ -360,12 +354,23 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         menu.tag = NSTextFinder.Action.showFindInterface.rawValue
         editor.performTextFinderAction(menu)
     }
-    @objc func menuAction(_ item: NSMenuItem) {
+    @MainActor @objc func menuAction(_ item: NSMenuItem) {
         guard let action = item.representedObject as? String else { return }
         switch action {
         case "new": newProject()
         case "open": openProject()
-        case "join": join()
+        case "library": showProjects(.projects)
+        case "invitations": showProjects(.invitations)
+        case "newLocal": newLocalPaper()
+        case "settings" where current == nil:
+            showProjects()
+            ProjectLibrary.shared.sheet = .account
+        case "undo" where current == nil, "redo" where current == nil:
+            if action == "undo" {
+                NSApp.keyWindow?.firstResponder?.undoManager?.undo()
+            } else {
+                NSApp.keyWindow?.firstResponder?.undoManager?.redo()
+            }
         case "guide": showGuide()
         case "updates": Updates.shared.check()
         case "example": example()
@@ -451,14 +456,17 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         let file = menu("File")
         add(file, "New Project…", "new", "n", [.command, .shift])
         add(file, "New File…", "newFile", "n")
-        add(file, "Open Project…", "open", "o")
+        add(file, "Show Projects", "library", "o")
+        add(file, "Invitations", "invitations", "i", [.command, .option])
+        file.addItem(.separator())
+        add(file, "Open Local Folder…", "open", "o", [.command, .option])
+        add(file, "New Local Paper…", "newLocal")
         let recent = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: "")
         let submenu = NSMenu(title: "Open Recent")
         submenu.delegate = self
         recent.submenu = submenu
         file.addItem(recent)
-        add(file, "Join Project…", "join", "j", [.command, .option])
-        add(file, "Share Project…", "share", "s", [.command, .shift])
+        add(file, "People and Sync…", "share", "s", [.command, .shift])
         add(file, "Add Files…", "add")
         add(file, "Show in Finder", "finder")
         file.addItem(.separator())

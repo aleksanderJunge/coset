@@ -19,12 +19,11 @@ enum QA {
         } catch { output(error.localizedDescription) }
     }
     static func start() {
-        guard let p = CosetApp.shared.current, let window = p.window else { return }
         if CommandLine.arguments.contains("--stay") { return }
-        if CommandLine.arguments.contains("--integration") {
+        if Application.testing {
             Task { @MainActor in
                 do {
-                    try await runSuite(p)
+                    try await testLibrary()
                     output("PASS  Mac integration suite")
                 } catch {
                     output("FAIL  " + error.localizedDescription)
@@ -34,6 +33,7 @@ enum QA {
             }
             return
         }
+        guard let p = CosetApp.shared.current, let window = p.window else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
             output(
                 "Opened \(p.files.map(\.path)), \(p.pageCount) pages, \(p.result?.duration ?? -1) ms. \(p.syncError) \(p.issue)"
@@ -77,7 +77,78 @@ extension QA {
             )
         }
     }
-    @MainActor static func runSuite(_ alice: Project) async throws {
+    @MainActor static func testLibrary() async throws {
+        let app = CosetApp.shared
+        let library = ProjectLibrary.shared
+        guard let w = app.libraryWindow, let key = readLine(), let keyB = readLine(),
+            let example = Bundle.main.url(forResource: "Example", withExtension: nil)
+        else {
+            throw CosetError("Expected project selector and disposable activation.")
+        }
+        try await wait("selector startup") { library.loaded }
+        try require(app.windows.isEmpty && !library.active, "Startup opened a project without being asked")
+        try await Task.sleep(nanoseconds: 450_000_000)
+        capture(w, "Activate")
+        var staged = Account()
+        staged.pendingKey = key
+        library.account = staged
+        try await Task.sleep(nanoseconds: 300_000_000)
+        capture(w, "Ready")
+        try await library.register(name: "@Noether", key: key)
+        guard let a = library.client, !library.staged else { throw CosetError("Activation failed") }
+        library.refresh()
+        try await wait("first project list") { library.lastUpdate != nil }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        capture(w, "Empty")
+        var b = Account()
+        b.pendingName = "hilbert"
+        b.pendingKey = keyB
+        let writer = DirectoryClient(try await DirectoryClient(b).register())
+        let title = "The Shape of Sound"
+        let body = try String(contentsOf: example.appendingPathComponent("main.tex"), encoding: .utf8)
+        let paper = try await library.create(name: title, body: body)
+        _ = try await library.create(name: "Symmetries of a finite group")
+        try require(library.mine.count == 2 && library.locations.isEmpty, "Creation depended on local files")
+        _ = try await a.invite("Hilbert", to: paper.id)
+        _ = try await writer.respond(paper.id, accept: true)
+        let access = try await writer.access(paper.id)
+        let (other, _) = try await writer.create("An introduction to invariant theory")
+        _ = try await writer.invite("noether", to: other)
+        library.refresh()
+        try await wait("inbox") { library.pending.count == 1 }
+        library.section = .invitations
+        try await Task.sleep(nanoseconds: 350_000_000)
+        capture(w, "Invitations")
+        library.respond(library.pending[0], accept: true)
+        try await wait("accepted") { library.mine.count == 3 && library.pending.isEmpty && !library.busy }
+        library.info = ""
+        let path = app.home.appendingPathComponent(title)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        let alice = try await library.attach(paper, to: path)
+        try await wait("remote starter") {
+            alice.synced && alice.byPath("main.tex") != nil && library.locations[paper.id]?.url != nil
+        }
+        try require(alice.displayName == "noether", "First window lost its username")
+        let remaining = try FileManager.default.contentsOfDirectory(at: example, includingPropertiesForKeys: nil)
+        for file in remaining where file.lastPathComponent != "main.tex" {
+            try FileManager.default.copyItem(at: file, to: path.appendingPathComponent(file.lastPathComponent))
+        }
+        alice.saveNow()
+        try await wait("full sample") { alice.files.count == 5 && alice.pageCount == 2 }
+        library.refresh()
+        try await wait("account refresh") { !library.refreshing }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        capture(w, "Projects")
+        let duplicate = app.open(path, remote: paper)
+        try require(duplicate === alice && app.windows.count == 1, "Folder was opened twice")
+        let restored = ProjectLibrary()
+        restored.start()
+        try await wait("restore account") { restored.active && restored.project(paper.id) != nil }
+        try require(restored.locations[paper.id]?.url?.path == path.path, "Lost working folder after relaunch")
+        output("PASS  Selector, activation, remote creation, invitations, folder choice, saved locations")
+        try await runSuite(alice, access: access)
+    }
+    @MainActor static func runSuite(_ alice: Project, access: FolderAccess) async throws {
         try await wait("initial PDF") { alice.pageCount == 2 && alice.result?.pdf != nil && alice.editor != nil }
         guard let writer = alice.editor, let original = alice.window else { throw CosetError("Missing Mac view") }
         output("Primary PDF ready \(alice.result!.duration) ms")
@@ -103,9 +174,7 @@ extension QA {
         writer.setSelectedRange(loc)
         alice.cursorChanged(loc)
         alice.announce()
-        var code = ""
-        alice.sharing(["op": "share", "mode": "device"]) { code = $0.str("code") }
-        try await wait("room start") { !code.isEmpty && alice.synced }
+        try await wait("room start") { alice.synced }
         alice.sharing(["op": "background", "enabled": true])
         let check = CosetApp.shared.home.appendingPathComponent("Menu.check")
         try await wait("background menu") {
@@ -117,7 +186,7 @@ extension QA {
         output("PASS  Background menu launched with the correct folder and controls")
         let guest = CosetApp.shared.home.appendingPathComponent("Guest")
         try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
-        guard let bob = CosetApp.shared.open(guest, invite: code, alias: "Test Guest") else {
+        guard let bob = CosetApp.shared.open(guest, remote: alice.remote, access: access) else {
             throw CosetError("Guest window did not open")
         }
         try await wait("second PDF and presence", timeout: 15) {
@@ -125,7 +194,10 @@ extension QA {
         }
         guard let guestEditor = bob.editor else { throw CosetError("No second editor") }
         try await wait("live selection") { guestEditor.remoteSelections.first?.1 == loc }
-        output("PASS  Two native windows with a live selection")
+        try require(
+            bob.peers.first?.name == "noether" && alice.peers.first?.name == "hilbert", "Mismatched cursor accounts"
+        )
+        output("PASS  Two native windows with registered names and a live selection")
         capture(original, "Original")
         logPosition(alice, "Prior to edit")
         let before = writer.visibleRect.origin

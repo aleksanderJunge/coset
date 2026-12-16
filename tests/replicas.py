@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real loopback peers. No access to existing projects, credentials or public hosts."""
+"""Real Mac account and folder clients, backed by an isolated test server."""
 from pathlib import Path
 from queue import Queue, Empty
 from subprocess import Popen, PIPE, run
@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import time
 
-EXE = Path(sys.argv[1] if len(sys.argv)>1 else "target/release/coset").resolve()
+EXE = Path(sys.argv[1] if len(sys.argv)>1 else ".build/check-service/release/coset").resolve()
 ENV = dict(os.environ)
 processes = []
 clients = []
@@ -91,18 +91,63 @@ class Client:
 def public_file(folder):
     return (folder/"main.tex").read_text()
 
-def relay(db,address="127.0.0.1:0"):
-    proc=launch("relay","--bind",address,"--store",db)
+def relay(db,port=0):
+    proc=launch("relay","--port",str(port),"--store",db)
     msg=proc.stdout.readline().strip()
     if not msg: raise RuntimeError(proc.stderr.read())
-    return proc,msg.split()[-1]
+    port=msg.split(":")[-1].split("/")[0]
+    ENV["COSET_TEST_PORT"]=port
+    return proc,port
+
+def fixture(db):
+    activation="".join(run([EXE,"issue-activation","--store",db],stdout=PIPE,check=True,text=True).stdout for _ in range(3))
+    with sqlite3.connect(db) as store:
+        assert store.execute("SELECT COUNT(*) FROM activations").fetchone()[0]==3
+    helper=Popen([".build/DirectorySmoke"],env=ENV,stdin=PIPE,stdout=PIPE,text=True)
+    processes.append(helper)
+    helper.stdin.write(activation)
+    helper.stdin.flush()
+    reply=helper.stdout.readline()
+    assert reply,"Directory test did not complete"
+    access=json.loads(reply)
+    with sqlite3.connect(db) as store:
+        assert store.execute("SELECT COUNT(*) FROM activations").fetchone()[0]==0
+        assert store.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]==3
+        store.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    for file in db.parent.glob(db.name+"*"):
+        raw=file.read_bytes()
+        assert all(k.encode() not in raw for k in activation.splitlines())
+        for data in access.values():
+            assert data["key"].encode() not in raw and data["ticket"].encode() not in raw
+    print("ok  Server-issued keys deleted on use, collisions, username invitations, decline, accept, access checks and key envelopes",flush=True)
+    return helper,access
+
+def denied(client,op,**args):
+    try: client.request(op,**args)
+    except AssertionError: return
+    raise AssertionError("Unexpected permission: "+op)
 
 def exercise(tmp):
     ENV["COSET_HOME"]=str(tmp/"db")
-    a,b,c,d=[tmp/name for name in ("Writer","Reviewer","Late peer","Via direct host")]
+    a,b,c,d=[tmp/name for name in ("Writer","Reviewer","Late reader","Occupied")]
     for path in [a,b,c,d]:path.mkdir()
     original="The field is quiet."
-    (a/"main.tex").write_text(original)
+    db=tmp/"relay.sqlite"
+    r,port=relay(db)
+    control,access=fixture(db)
+    (d/"irrelevant.bin").write_bytes(b"untouched")
+    occupied=Client(d)
+    denied(occupied,**access["a"])
+    assert (d/"irrelevant.bin").read_bytes()==b"untouched"
+    occupied.close()
+    alice=Client(a)
+    for old in ("share","join","invite"):
+        denied(alice,old)
+    denied(alice,url="ws://127.0.0.1/",**access["a"])
+    denied(alice,**dict(access["a"],room="0"*64))
+    alice.request(**access["a"])
+    wait_for(lambda:public_file(a)==original,msg="remote creation before folder choice")
+    wait_for(alice.synced)
     (a/"figures").mkdir()
     (a/"figures"/"experiment.png").write_bytes(b"secret media bytes\0"*1024)
     (a/"references.bib").write_text("@book{coset, title={Coset}}")
@@ -110,13 +155,10 @@ def exercise(tmp):
     # A configured Git remote must not impact offline support.
     run(["git","init","-q","-b","main",str(a)],check=True)
     run(["git","-C",str(a),"remote","add","origin",str(tmp/"unused.git")],check=True)
-    db=tmp/"relay.sqlite"
-    r,url=relay(db)
-    alice=Client(a)
-    invitation=alice.request("share",mode="relay",url=url)["code"]
+    alice.request("flush")
     wait_for(alice.synced,msg="original upload")
     bob=Client(b)
-    bob.request("join",code=invitation)
+    bob.request(**access["b"])
     wait_for(lambda:public_file(b)==original,msg="initial source")
     wait_for(bob.synced)
     assert (b/"figures"/"experiment.png").read_bytes()==(a/"figures"/"experiment.png").read_bytes()
@@ -126,7 +168,7 @@ def exercise(tmp):
     presence=dict(file=shared_id,session="Alice-session",name="A writer",a="abc",b="def",seq=3)
     alice.request("presence",value=presence)
     got=bob.read(lambda m:m["type"]=="presence")
-    assert got["value"]==presence
+    assert got["value"]==dict(presence,name="ada")
     print("ok  Live presence through independent clients",flush=True)
     alice.request("pause")
     bob.request("pause")
@@ -143,7 +185,7 @@ def exercise(tmp):
     alice.close()
     # No overlap between the writers. Relay must retain the change.
     stop(r)
-    r,_=relay(db,url.removeprefix("ws://"))
+    r,_=relay(db,port)
     bob=Client(b)
     bob.request("resume")
     expected="The blue field is very quiet."
@@ -151,7 +193,7 @@ def exercise(tmp):
     wait_for(bob.synced)
     bob.close()
     carol=Client(c)
-    carol.request("join",code=invitation)
+    carol.request(**access["c"])
     wait_for(lambda:public_file(c)==expected,msg="late peer with both prior writers offline")
     assert not carol.events
     alice=Client(a)
@@ -175,64 +217,53 @@ def exercise(tmp):
             assert needle not in record
     stmt.close()
     print("ok  Rename identity, persisted ciphertext, no cursor history on disk",flush=True)
-    alice.request("disconnect")
-    direct=alice.request("share",mode="device")["code"]
-    dan=Client(d)
-    dan.request("join",code=direct)
-    wait_for(lambda:(d/"study.tex").read_text()==(a/"study.tex").read_text(),msg="no-server loopback sharing")
-    (d/"study.tex").write_text("From guest.\n"+(d/"study.tex").read_text())
-    dan.request("flush")
-    wait_for(lambda:(a/"study.tex").read_text()==(d/"study.tex").read_text())
-    print("ok  Direct host and guest exchange, both directions",flush=True)
-    alice.request("pause")
-    wait_for(lambda:not dan.request("status")["sync"]["online"],msg="host closes existing guest")
-    alice.request("resume")
-    wait_for(dan.synced,msg="guest reconnect")
-    for _ in range(3):
-        alice.request("pause")
-        alice.request("resume")
-    wait_for(alice.synced,msg="rapid listener restart")
-    wait_for(dan.synced)
-    print("ok  Active peer connections end when the host pauses and resume on the same port",flush=True)
+    control.stdin.write("remove\n")
+    control.stdin.flush()
+    assert control.stdout.readline().strip()=="removed"
+    wait_for(lambda:not carol.request("status")["sync"]["online"],msg="removal closes active socket")
+    (c/"study.tex").write_text("Blocked edit.")
+    carol.request("flush")
+    bob=Client(b)
+    wait_for(bob.synced)
+    wait_for(lambda:(b/"study.tex").read_text()==(a/"study.tex").read_text(),msg="remaining members catch up")
+    time.sleep(1.3)
+    assert (b/"study.tex").read_text()=="Today. "+expected
+    assert not carol.request("status")["sync"]["online"]
+    print("ok  Membership removal closes live sync and blocks reconnect",flush=True)
     monitor=Path(alice.hello["state"])/"monitor.json"
     assert not monitor.exists()
     alice.request("background",enabled=True)
     assert monitor.exists(), monitor
     assert a.resolve()==Path(json.loads(monitor.read_text())["root"])
-    assert direct not in monitor.read_text() and monitor.stat().st_mode & 0o077==0
+    assert access["a"]["ticket"] not in monitor.read_text() and monitor.stat().st_mode & 0o077==0
     pid=alice.request("status")["pid"]
     alice.proc.stdin.close()
     alice.proc.wait(3)
     time.sleep(8.7)
     body="Independently updated.\n"+(a/"study.tex").read_text()
     (a/"study.tex").write_text(body)
-    wait_for(lambda:(d/"study.tex").read_text()==body,msg="background projection without open editors")
+    wait_for(lambda:(b/"study.tex").read_text()==body,msg="background projection without open editors")
     alice=Client(a)
     assert pid==alice.request("status")["pid"]
     run([EXE,"background",a,"off"],env=ENV,check=True,stdout=PIPE)
     wait_for(lambda:not monitor.exists())
     print("ok  Background service survives editor exit, shares disk edits and stops advertising when disabled",flush=True)
-    dan.close()
+    bob.close()
     alice.close()
     carol.close()
-    stop(r)
+    plugin(tmp,db,port,r,access)
 
-def plugin_and_hybrid(tmp):
-    # The explicit loopback address prevents exposure to the LAN.
+def plugin(tmp,db,port,server,access):
     a,b=tmp/"Plugin one",tmp/"Plugin two"
     a.mkdir(); b.mkdir()
     host=Client(a)
-    created=host.request("create",seq=0,path="draft.md",text="A 🌐 study.")
-    shared=created["id"]
     guest=Client(b)
-    db=tmp/"dual.sqlite"
-    server,addr=relay(db)
-    code=host.request("share",mode="hybrid",url=addr,address="127.0.0.1")["code"]
-    guest.request("join",code=code)
-    def dual(client):
-        links=client.request("status")["sync"]["links"]
-        return len(links)==2 and all(link["synced"] for link in links)
-    wait_for(lambda:dual(host) and dual(guest) and (b/"draft.md").exists(),msg="dual routes")
+    host.request(**access["a"])
+    guest.request(**access["b"])
+    wait_for(lambda:host.synced() and guest.synced(),msg="two writers joined")
+    created=host.request("create",seq=host.request("files")["seq"],path="draft.md",text="A 🌐 study.")
+    shared=created["id"]
+    wait_for(lambda:(b/"draft.md").exists())
     version=guest.request("text",id=shared)
     marker=guest.request("mark",id=shared,start=2,end=4)
     for wrong,reason in [({"seq":-1,"start":1},"seq"),({"seq":version["seq"],"start":3},"UTF-16")]:
@@ -243,14 +274,15 @@ def plugin_and_hybrid(tmp):
     wait_for(lambda:not guest.request("status")["sync"]["links"][0]["online"],msg="relay drop")
     changed=host.request("text",id=shared)
     host.request("edit",id=shared,seq=changed["seq"],start=0,delete=0,text="New. ")
-    wait_for(lambda:guest.request("text",id=shared)["text"]=="New. A 🌐 study.",msg="direct failover")
+    assert guest.request("text",id=shared)["text"]=="A 🌐 study."
+    server,_=relay(db,port)
+    wait_for(lambda:guest.request("text",id=shared)["text"]=="New. A 🌐 study.",msg="server recovery")
     pos=guest.request("resolve",id=shared,a=marker["a"],b=marker["b"])
     assert (pos["start"],pos["end"])==(7,9)
     print("ok  JSON-only editor, guarded UTF-16 changes and cursor preservation during relay outage",flush=True)
-    server,_=relay(db,addr.removeprefix("ws://"))
-    wait_for(lambda:dual(host) and dual(guest),timeout=15,msg="relay recovers")
+    wait_for(lambda:host.synced() and guest.synced(),timeout=15,msg="service recovers")
     host.request("pause")
-    wait_for(lambda:not guest.request("status")["sync"]["links"][1]["online"],msg="direct route down")
+    wait_for(lambda:not host.request("status")["sync"]["online"],msg="pause")
     remote=guest.request("text",id=shared)
     s=guest.request("edit",id=shared,seq=remote["seq"],start=0,delete=0,text="Reviewed. ")
     seq=s["seq"]
@@ -267,7 +299,7 @@ def plugin_and_hybrid(tmp):
     host.request("resume")
     target="+"*count+"Reviewed. New. A 🌐 study."
     wait_for(lambda:(a/"draft.md").read_text()==target,timeout=22,msg="offline backlog over recovered relay")
-    wait_for(lambda:dual(host),timeout=15,msg="restored routes")
+    wait_for(host.synced,timeout=15,msg="reconnected")
     time.sleep(.2)
     restored=host.request("text",id=shared)
     assert restored["text"]==target,restored
@@ -279,13 +311,12 @@ def plugin_and_hybrid(tmp):
     assert not (a/"notes/draft.md").exists()
     host.close()
     stop(server)
-    print("ok  Hybrid fallback in both directions, no duplicated edits after reconnect, rename and delete",flush=True)
+    print("ok  Server rejoin, no duplicated edits after reconnect, rename and delete",flush=True)
 
 if __name__=="__main__":
     with TemporaryDirectory(prefix="coset-loopback-") as directory:
         try:
             exercise(Path(directory))
-            plugin_and_hybrid(Path(directory))
         finally:
             for client in clients.copy():
                 try:client.close()

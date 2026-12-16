@@ -16,6 +16,8 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
     let op = string(request, "op")?;
     let id = request["id"].as_str().unwrap_or("");
     match op {
+        "prepareProject" => records::seed(string(request, "text")?),
+        "roomID" => Ok(json!({"room":records::RecordKey::parse(string(request,"key")?)?.room()})),
         "receive" => {
             let before = replica.version();
             replica.receive(&decode(string(request, "data")?)?)?;

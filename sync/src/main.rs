@@ -1,11 +1,11 @@
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+use anyhow::Context;
+use anyhow::{bail, ensure, Result};
 use clap::{Parser, Subcommand};
 use coset::agent::{Paths, LINE_LIMIT};
-use coset::relay::{Policy, Relay};
-use coset::wire::Invite;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ enum Action {
     Flush { folder: PathBuf },
     /// Pause network connections. Changes continue locally.
     Pause { folder: PathBuf },
-    /// Reconnect to configured peers.
+    /// Reconnect to Coset’s project service.
     Resume { folder: PathBuf },
     /// Keep a shared folder running after the editor exits, or turn this off.
     Background {
@@ -48,42 +48,23 @@ enum Action {
     },
     /// Stop the local process for this project.
     Stop { folder: PathBuf },
-    /// Start a room. Invite on stdout grants edit access to the project and its history.
-    Share {
-        folder: PathBuf,
-        #[arg(long)]
-        relay: Option<String>,
-        #[arg(long)]
-        nearby: bool,
-        #[arg(long, default_value_t = 0)]
+    /// Stop syncing a folder while retaining its files and local history.
+    Disconnect { folder: PathBuf },
+    /// Start the authenticated service behind the TLS gateway.
+    #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+    Relay {
+        #[arg(long, default_value_t = 7654)]
         port: u16,
         #[arg(long)]
-        background: bool,
-    },
-    /// Read one invite from stdin and connect an empty folder.
-    Join {
-        folder: PathBuf,
-        #[arg(long)]
-        background: bool,
-    },
-    /// Display an existing invite.
-    Invite { folder: PathBuf },
-    /// Forget a connection. Local files, history and other replicas are retained.
-    Disconnect { folder: PathBuf },
-    /// Check an invite without connecting. Reads it from stdin.
-    Inspect,
-    /// Run a persistent, content-encrypted WebSocket relay.
-    Relay {
-        #[arg(long, default_value = "127.0.0.1:7654")]
-        bind: SocketAddr,
-        #[arg(long, default_value = "coset-relay.sqlite")]
         store: PathBuf,
-        /// Limit the SQLite database size. Leave extra room for its write-ahead log.
         #[arg(long)]
         max_store_mib: Option<u32>,
-        /// Read the room creation credential from a service-owned file.
+    },
+    /// Mint a single-use registration credential on the server.
+    #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+    IssueActivation {
         #[arg(long)]
-        create_token_file: Option<PathBuf>,
+        store: PathBuf,
     },
 }
 fn attach(paths: &Paths, start: bool) -> Result<UnixStream> {
@@ -98,7 +79,6 @@ fn attach(paths: &Paths, start: bool) -> Result<UnixStream> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg("agent")
         .arg("--automatic")
-        .env_remove("COSET_CREATE_TOKEN")
         .arg(&paths.root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -158,20 +138,11 @@ fn one(folder: &Path, mut cmd: Value) -> Result<()> {
             if v["ok"] != true {
                 bail!("{}", v["error"].as_str().unwrap_or("Command failed"))
             }
-            if let Some(code) = v["result"]["code"].as_str() {
-                println!("{code}")
-            } else {
-                println!("{}", serde_json::to_string_pretty(&v["result"])?)
-            }
+            println!("{}", serde_json::to_string_pretty(&v["result"])?);
             return Ok(());
         }
     }
     bail!("Service disconnected")
-}
-fn read_code() -> Result<String> {
-    let mut s = String::new();
-    std::io::stdin().lock().take(4096).read_line(&mut s)?;
-    Ok(s.trim().to_owned())
 }
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
@@ -184,43 +155,39 @@ fn main() -> Result<()> {
         libc::umask(0o077);
     }
     match Cli::parse().command {
-        Action::Agent{folder,automatic}=>runtime()?.block_on(coset::agent::run(Paths::new(&folder)?,!automatic)),
-        Action::Connect{folder}=>stream(&folder),
-        Action::Status{folder}=>one(&folder,json!({"op":"status"})),
-        Action::Stop{folder}=>one(&folder,json!({"op":"stop"})),
-        Action::Flush{folder}=>one(&folder,json!({"op":"flush"})),
-        Action::Background{folder,mode}=>one(&folder,json!({"op":"background","enabled":mode=="on"})),
-        Action::Pause{folder}=>one(&folder,json!({"op":"pause"})),
-        Action::Resume{folder}=>one(&folder,json!({"op":"resume"})),
-        Action::Invite{folder}=>one(&folder,json!({"op":"invite"})),
-        Action::Disconnect{folder}=>one(&folder,json!({"op":"disconnect"})),
-        Action::Inspect=>{
-            let i=Invite::parse(&read_code()?)?;
-            println!("{}",json!({"url":i.url,"nearby":i.nearby}));
+        Action::Agent { folder, automatic } => {
+            runtime()?.block_on(coset::agent::run(Paths::new(&folder)?, !automatic))
+        }
+        Action::Connect { folder } => stream(&folder),
+        Action::Status { folder } => one(&folder, json!({"op":"status"})),
+        Action::Stop { folder } => one(&folder, json!({"op":"stop"})),
+        Action::Flush { folder } => one(&folder, json!({"op":"flush"})),
+        Action::Background { folder, mode } => {
+            one(&folder, json!({"op":"background","enabled":mode=="on"}))
+        }
+        Action::Pause { folder } => one(&folder, json!({"op":"pause"})),
+        Action::Resume { folder } => one(&folder, json!({"op":"resume"})),
+        Action::Disconnect { folder } => one(&folder, json!({"op":"disconnect"})),
+        #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+        Action::IssueActivation { store } => {
+            println!("{}", coset::directory::issue_on_server(&store)?);
             Ok(())
         }
-        Action::Share{folder,relay,nearby,port,background}=>{
-            let mode=match (relay.is_some(),nearby){(true,true)=>"hybrid",(true,false)=>"relay",(false,true)=>"nearby",_=>"device"};
-            one(&folder,json!({"op":"share","mode":mode,"url":relay,"port":port,"background":background,"createToken":std::env::var("COSET_CREATE_TOKEN").ok()}))
-        }
-        Action::Join{folder,background}=>{
-            ensure!(std::fs::read_dir(&folder)?.all(|e|e.is_ok_and(|e|e.file_name()==".DS_Store")),"Join in an empty folder");
-            one(&folder,json!({"op":"join","code":read_code()?,"background":background}))
-        }
-        Action::Relay{bind,store,max_store_mib,create_token_file}=>runtime()?.block_on(async move{
-            let create_token=if let Some(file)=create_token_file{
-                let secret=std::fs::read_to_string(file).context("Reading creation credential")?;
-                let token=secret.trim().to_owned();
-                ensure!((24..=512).contains(&token.len()),"Expected a creation credential of 24 to 512 characters");
-                Some(token)
-            }else{std::env::var("COSET_CREATE_TOKEN").ok().filter(|s|!s.is_empty())};
-            ensure!(bind.ip().is_loopback()||create_token.as_ref().is_some_and(|s|s.len()>=24),"Set COSET_CREATE_TOKEN (at least 24 characters) before binding a relay outside localhost");
-            let relay=Relay::open(&store,Policy{only_room:None,create_token}).context("Opening relay store")?;
-            if let Some(size)=max_store_mib{relay.limit_mib(size)?;}
-            let listener=tokio::net::TcpListener::bind(bind).await?;
-            println!("Coset relay listening at ws://{}",listener.local_addr()?);
+        #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+        Action::Relay {
+            port,
+            store,
+            max_store_mib,
+        } => runtime()?.block_on(async move {
+            let relay = coset::relay::Relay::open(&store).context("Opening project store")?;
+            if let Some(size) = max_store_mib {
+                relay.limit_mib(size)?;
+            }
+            let listener =
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+            println!("Coset listening at ws://{}/sync", listener.local_addr()?);
             std::io::stdout().flush()?;
             relay.run(listener).await
-        })
+        }),
     }
 }

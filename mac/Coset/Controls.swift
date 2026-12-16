@@ -183,9 +183,10 @@ struct Header: View {
             ToolButton("sidebar.left", "Toggle sidebar  ⌘⌥S") { p.sidebar.toggle() }
             Rule(vertical: true).frame(height: 18)
             Menu {
+                Button("Show Projects") { CosetApp.shared.showProjects(.projects) }
                 Button("New Project…") { CosetApp.shared.newProject() }
                 Button("Open Folder…") { CosetApp.shared.openProject() }
-                Button("Join Project…") { CosetApp.shared.join() }
+                Button("Invitations") { CosetApp.shared.showProjects(.invitations) }
                 Divider()
                 Button("Show in Finder") { p.reveal() }
                 Button("Project Settings…") { p.sheet = .settings }
@@ -247,15 +248,16 @@ struct Header: View {
                     .padding(14)
                 }
             }
+            InvitationIndicator()
             Button {
-                p.sheet = .share
+                if p.shared { p.sheet = .share } else { CosetApp.shared.showProjects(.projects) }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: p.shared ? "person.2.fill" : "person.badge.plus")
-                    Text("Share")
+                    Image(systemName: p.shared ? "person.2.fill" : "square.stack")
+                    Text(p.shared ? "People" : "Projects")
                 }
             }
-            .buttonStyle(OutlineButton()).help("Share this project")
+            .buttonStyle(OutlineButton()).help(p.shared ? "Invite people and manage sync" : "Show Projects")
             Rule(vertical: true).frame(height: 19).padding(.horizontal, 4)
             layoutPicker
             typeset.padding(.leading, 4)
@@ -316,5 +318,23 @@ struct Header: View {
             .help("Typesetting options")
         }
         .frame(height: 30).background(Paint.button, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct InvitationIndicator: View {
+    @ObservedObject private var library = ProjectLibrary.shared
+    var body: some View {
+        if !library.pending.isEmpty {
+            Button {
+                CosetApp.shared.showProjects(.invitations)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "tray.full")
+                    Text(String(library.pending.count)).font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(Paint.accent)
+            }
+            .buttonStyle(HoverButton()).help("Show project invitations")
+        }
     }
 }

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Install as /usr/local/sbin/coset-key, owned by root, mode 0700.
+# Only the one-time registration key goes to standard output.
+set -eu
+umask 077
+if [ "$#" -ne 0 ]; then
+    echo "Usage: coset-key" >&2
+    exit 2
+fi
+systemctl is-active --quiet coset-relay.service
+exec /usr/local/libexec/coset-relay issue-activation --store /var/lib/coset-relay/relay.sqlite

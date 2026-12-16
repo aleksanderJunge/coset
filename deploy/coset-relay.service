@@ -1,5 +1,5 @@
 [Unit]
-Description=Coset encrypted collaboration relay
+Description=Coset account and collaboration service
 After=network.target
 StartLimitBurst=5
 StartLimitIntervalSec=60
@@ -11,8 +11,7 @@ StateDirectory=coset-relay
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/coset-relay
 UMask=0077
-LoadCredential=create-token:/etc/coset-relay/create-token
-ExecStart=/usr/local/libexec/coset-relay relay --bind 127.0.0.1:7654 --store /var/lib/coset-relay/relay.sqlite --max-store-mib 160 --create-token-file %d/create-token
+ExecStart=/usr/local/libexec/coset-relay relay --port 7654 --store /var/lib/coset-relay/relay.sqlite --max-store-mib 160
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

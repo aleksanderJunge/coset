@@ -6,6 +6,7 @@
 
 pub mod editor;
 pub mod paths;
+pub mod records;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use automerge::{
     transaction::Transactable, AutoCommit, ChangeHash, Cursor, ObjId, ObjType, ReadDoc, ROOT,

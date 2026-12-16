@@ -75,34 +75,35 @@ struct Guide: View {
         switch section {
         case .start:
             block(
-                "Write in a folder",
-                "Open a paper’s folder or its main .tex file. Your changes are saved automatically. Use the arrow beside Typeset to choose the main document when a project has several."
+                "Activate on this Mac",
+                "Enter a one-time activation key and choose a username. Your account is saved to this Mac’s login Keychain. Only the server operator can issue keys. The service deletes each key when registration succeeds."
             )
             block(
-                "Try two writers on one Mac",
-                "Open the example paper. Choose Share, This Mac, then Create Invite. Click Open a Second Local Copy. Edit the abstract in one window and watch the other window’s text and PDF change."
+                "Create a project",
+                "Open Projects (⌘O), click New Project and give your paper a name. The new project includes main.tex. Pick a working folder now or click Open later. Coset remembers your choice."
             )
             block(
-                "Try going offline",
-                "Open Share in the second window and click Pause. Make a change in each window, then click Resume. The service merges the edits and updates both folders."
+                "Use an existing folder",
+                "On This Mac shows recent local folders. Opening a local folder keeps it local. To share work, create a Coset project, then add your files to its working folder."
             )
-            Button("Open Example Paper") { CosetApp.shared.example() }.buttonStyle(MainButton())
+            Button("Show Projects") { CosetApp.shared.showProjects(.projects) }.buttonStyle(MainButton())
+            Button("Open Example Paper") { CosetApp.shared.example() }.buttonStyle(OutlineButton())
         case .share:
             block(
-                "Choose where to connect",
-                "This Mac makes a private local test. Nearby hosts a session on your network while your Mac is awake. Server connects to a persistent relay. The default host requires an owner key to create a project. You can also supply your own WebSocket address. Enable nearby connections with a server to use both routes."
+                "Invite by username",
+                "Open People from a project or from its row in Projects. The owner can invite activated members by username. They see the invitation in Coset and can accept or decline."
             )
             block(
-                "Invite a coauthor",
-                "Share the invite privately. Your coauthor can paste it into File → Join Project and choose a new folder. The link grants editing access to supported files, future additions and recorded history. Share only with people you trust."
+                "Accept an invitation",
+                "Open Invitations, click Accept, then open the project from Projects. Each writer chooses a separate folder. Members can edit all supported files and see the shared history."
             )
             block(
-                "Follow an edit",
-                "Click a coauthor’s initials to find their cursor. Names and selections are temporary. To keep syncing after quitting, enable background sync in Share. The aH menu in the menu bar controls active folders."
+                "Follow a coauthor",
+                "Click a coauthor’s initial to find their cursor. Names and selections are temporary. To keep syncing after quitting, enable background sync in People. The menu bar controls active folders."
             )
             block(
-                "Leave a session",
-                "Disconnect keeps your local files. Other copies and server history remain. To limit future access, start a new session with a fresh invite."
+                "Offline and removal",
+                "Keep writing offline. Coset rejoins the same service when your connection returns. Removing a member stops future sync. Files and history already on their Mac remain there."
             )
         case .files:
             block(
@@ -159,7 +160,8 @@ struct Guide: View {
             Grid(alignment: .leading, horizontalSpacing: 35, verticalSpacing: 11) {
                 ForEach(
                     [
-                        "Open project|⌘O", "New project|⇧⌘N", "New file|⌘N", "Join|⌥⌘J", "Share|⇧⌘S", "Save now|⌘S",
+                        "Open project|⌘O", "New project|⇧⌘N", "New file|⌘N", "Invitations|⌥⌘I", "People|⇧⌘S",
+                        "Save now|⌘S",
                         "Find in project|⇧⌘F", "Toggle comment|⌘/", "Typeset from scratch|⌘↩", "Jump to PDF|⇧⌘J",
                         "Build log|⇧⌘L", "Export PDF|⇧⌘E", "Source, split, PDF|⌘1, ⌘2, ⌘3",
                     ], id: \.self

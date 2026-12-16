@@ -56,7 +56,8 @@ final class Project: ObservableObject {
     private var assetRetries = 0
     private var gitRefresh: DispatchWorkItem?
     private var desiredPath: String?
-    private var waitingForJoin: String?
+    private var pendingAccess: FolderAccess?
+    let remote: WorkspaceProject?
     private(set) var sources = [String: String]()
     private var histories = [String: UndoManager]()
     private var savedMarks = [String: AnchorPair]()
@@ -75,7 +76,6 @@ final class Project: ObservableObject {
     weak var editor: SourceView?
     weak var preview: PaperView?
     weak var window: NSWindow?
-    var onOpenLocalCopy: ((String) -> Void)?
 
     @Published var displayName: String
     @Published var ready = false
@@ -92,6 +92,8 @@ final class Project: ObservableObject {
     @Published var notice = ""
     @Published var status = JSON() {
         didSet {
+            let registered = status.obj("sync").str("username")
+            if !registered.isEmpty && registered != displayName { displayName = registered }
             if status.obj("sync").flag("background") && !oldValue.obj("sync").flag("background") {
                 CosetApp.shared.showBackgroundMenu()
             }
@@ -117,12 +119,16 @@ final class Project: ObservableObject {
     @Published var lineNumbers = true
     @Published var softWrap = true
     @Published var assetRevision = 0
-    var joinInProgress = false
+    @Published var joinInProgress = false
 
     var active: ProjectFile? { file(activeID) }
     var master: ProjectFile? { file(masterID) }
     var projectKey: String { "project." + key }
     var sync: JSON { status.obj("sync") }
+    var accessEnded: Bool {
+        let reason = sync.array("links").first?.str("note") ?? ""
+        return reason.contains("access has ended") || reason.contains("no longer has access")
+    }
     var shared: Bool { !sync.str("mode").isEmpty && sync.str("mode") != "local" }
     var online: Bool { sync.flag("online") }
     var paused: Bool { sync.flag("paused") }
@@ -139,26 +145,24 @@ final class Project: ObservableObject {
         if dirty { return "Saving…" }
         if !shared { return "Saved on Mac" }
         if paused { return "Sync paused" }
+        if accessEnded { return "Access ended · saved locally" }
         if !online { return "Offline · saved" }
-        if sync.array("links").count > 1 && sync.array("links").first?.flag("online") == false {
-            return "Nearby only"
-        }
         return synced ? "Up to date" : "Syncing…"
     }
     func file(_ id: String) -> ProjectFile? { files.first { $0.id == id } }
     func byPath(_ path: String) -> ProjectFile? { files.first { $0.path == path } }
     var activeText: String { sources[activeID] ?? "" }
     var isPreviewStale: Bool { lastPDF != nil && (result?.pdf == nil || buildSerial > latestApplied) }
-    init(root: URL, initialFile: String? = nil, join: String? = nil, alias: String? = nil) {
+    init(root: URL, initialFile: String? = nil, remote: WorkspaceProject? = nil, access: FolderAccess? = nil) {
         self.root = root
-        self.name = root.lastPathComponent
+        self.remote = remote
+        self.name = remote?.name ?? root.lastPathComponent
         key = Data(root.path.utf8).base64EncodedString()
         service = ServiceClient(root: root)
         git = GitController(folder: root)
         desiredPath = initialFile
-        waitingForJoin = join
-        let userName = UserDefaults.standard.string(forKey: "displayName") ?? NSFullUserName()
-        displayName = alias ?? (userName.isEmpty ? "Writer" : userName)
+        pendingAccess = access
+        displayName = access?.username ?? (NSFullUserName().isEmpty ? "Writer" : NSFullUserName())
         if let n = defaults.object(forKey: "editor.fontSize") as? Double { fontSize = n }
         lineNumbers = defaults.object(forKey: "editor.lines") as? Bool ?? true
         softWrap = defaults.object(forKey: "editor.wrap") as? Bool ?? true
@@ -237,12 +241,20 @@ final class Project: ObservableObject {
                 try replayLocal(home)
                 try refresh()
                 ready = true
-                if let code = waitingForJoin {
-                    waitingForJoin = nil
+                if let access = pendingAccess {
                     joinInProgress = true
-                    sharing(["op": "join", "code": code, "background": false]) { [weak self] _ in
-                        self?.joinInProgress = false
+                    sharing(access.request) { [weak self] _ in
+                        guard let self else { return }
+                        self.joinInProgress = false
+                        self.pendingAccess = nil
+                        MainActor.assumeIsolated {
+                            ProjectLibrary.shared.bind(access.room, username: access.username, folder: self.root)
+                        }
+                        self.announce()
                     }
+                } else if let remote, sync.str("room") != remote.id {
+                    issue =
+                        "This folder is no longer connected to this project. Open Projects to choose a new folder."
                 }
                 announce()
             case "status":

@@ -8,11 +8,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
-pub const CHANGE: u8 = 1;
-pub const ASSET: u8 = 2;
-pub const PRESENCE: u8 = 3;
-pub const MAX_ASSET: usize = 24 * 1024 * 1024;
-pub const MAX_CHANGE: usize = 32 * 1024 * 1024;
+pub use coset_core::records::{ASSET, CHANGE, MAX_ASSET, MAX_CHANGE, PRESENCE};
 
 #[derive(Debug)]
 pub struct Record {

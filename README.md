@@ -2,36 +2,41 @@
 
 # Coset
 
-Write a LaTeX paper together in ordinary folders on your Macs. Each author has a local copy, a live PDF preview and a cursor in the shared draft. You can keep editing offline. The background service merges edits when you reconnect.
+Write a paper with coauthors in a native Mac editor. The project lives in an ordinary folder on each Mac. Edit offline, see a live PDF and follow a collaborator’s cursor. A single Coset service manages accounts, projects, invitations and sync.
 
 [Download Coset for Mac](https://github.com/petitnau/coset/releases/latest/download/Coset-macOS.zip) · [Release notes and checksums](https://github.com/petitnau/coset/releases/latest) · [How sync works](docs/Architecture.md)
 
 **Early preview for macOS 14 or newer** on Apple silicon and Intel. This build has an ad hoc code signature. It lacks Apple Developer ID signing and notarization, so macOS may block the downloaded app. You can also build from source. Use a copy of your work, keep independent backups and invite only trusted collaborators.
 
-## Try it on one Mac
+![Coset project selector with three sample papers](docs/Projects.png)
 
-1. Install [MacTeX](https://www.tug.org/mactex/) for pdfLaTeX, BibTeX and SyncTeX. You can edit and sync without TeX.
-2. Open **Help → Open Example Paper**. The sample has multiple files, a vector figure, equations and a bibliography.
-3. Choose **Share → This Mac → Create Invite → Open a Second Local Copy**. Edit a sentence. Follow the other writer by clicking their initials.
-4. Pause sync in one window, edit both copies and resume. Compare the source and the PDFs.
+## Start a paper
+
+Open Coset to see **Projects**. Local editing works without an account. For a test paper with multiple files, a figure, equations and references, choose **Example Paper**. Install [MacTeX](https://www.tug.org/mactex/) for pdfLaTeX, BibTeX and SyncTeX.
+
+1. Get a single-use activation key from the server operator. Enter it and choose a username. The server deletes the key when signup succeeds. If the username is taken, choose another with the same key.
+2. Select **New Project**. Coset creates a project with an encrypted `main.tex` before asking for a local folder. Cancel the folder picker to open the project later.
+3. Choose **Open** to create a working folder on your Mac. To choose an existing empty folder, use the project’s contextual menu. Coset remembers your choice. Edit in that folder even when you are offline.
+4. To collaborate on an existing paper, copy the files you want to share into the new working folder. Opening an ordinary local folder leaves it local.
 
 ## Write with a coauthor
 
-Open a dedicated project folder with **File → Open Project**. Choose the root file beside **Typeset**. Coset saves changes as you type. For sharing, review the project files first.
+The project owner chooses **People** in the editor or beside the project name and enters a registered username. The recipient chooses **Invitations → Accept**, opens the project and picks their own folder. Each accepted member can read the shared history and edit the supported files. Owners can cancel an invitation or remove a member. Removal ends server access and leaves prior downloads on the former member’s Mac.
 
-- **Nearby** lets a coauthor connect directly while the host is awake.
-- **Server** queues encrypted edits for offline writers. Creating a room on the default server requires an owner key. You can enter your own server URL. Enable nearby connections as well for both routes.
-- **Join** by pasting the private invite in **File → Join Project** and choosing a fresh folder. The invite is sufficient to read history, edit files and invite others. Anyone who obtains it can do the same.
-- **Background sync** keeps the project service running after the editor closes. The menu bar shows active folders. Disconnect keeps local files and leaves other replicas and server history intact.
+Click a coauthor’s initial to follow their cursor. In **People**, pause sync or keep it running when Coset closes. The menu bar controls active background folders.
 
-This preview opens your last folder or the sample. Each project starts locally. There are no accounts, shared project directory, member roles or individual revocation yet.
+![An invitation addressed to a sample account](docs/Invitations.png)
+
+### Upgrading from 0.1.0
+
+Only the central service can connect collaborators. The previous invitation links and nearby sessions no longer work. Your working files remain on disk. Accounts are specific to this Mac login and kept in the login Keychain. There is no account transfer or recovery yet. See [the server operator guide](docs/Architecture.md#server-operations) for issuing registration keys.
 
 ## Working with files
 
 - Use a separate folder per writer. Before opening it, put local exclusions in `.cosetignore` using Git-style patterns. The [file policy](engine/src/paths.rs) includes several source formats in addition to TeX, plus images, PDFs and fonts. Dotfiles, `.git` and common build directories are excluded. Excluding a file later cannot remove past versions from the history.
 - The import limits are 4 MiB per UTF-8 source and 24 MiB per asset. Avoid another file sync service on the same folder. See **Settings → Show Recovered Files** for local recovery copies.
 - Command-click source or PDF to jump between them. The preview reuses temporary output, checks compatible preamble caches against ordinary builds, and keeps the last successful PDF during errors. Export builds a clean copy. This version supports pdfLaTeX and classic BibTeX. Shell escape is disabled.
-- Use the branch button to review changes, select a commit, push or fast-forward a clean working tree. Git needs the system Git tools. Configure remotes and credentials separately. Keep the same branch checked out during collaboration. Git history and credentials stay outside the live session.
+- Use the branch button to review changes, select files to commit, push or fast-forward a clean working tree. Git needs the system Git tools. Configure remotes and credentials separately. Keep the same branch checked out during collaboration. Git history and credentials stay outside the live session.
 
 ## Build and test
 
@@ -44,13 +49,7 @@ open .build/Local/Coset.app
 
 The local build uses the host architecture and disables the production update feed. The build downloads the pinned Sparkle framework and checks its SHA-256 digest. Cargo dependencies are locked. The Swift build was tested with Swift 6.3 in Swift 5 language mode.
 
-```sh
-cargo test --locked --release --workspace
-scripts/build.sh --tests
-python3 tests/replicas.py
-scripts/qa.sh --integration
-python3 tests/updater.py
-```
+Run the full checks with `scripts/check.sh`. They cover the Rust engine, closed account service, native UI, offline replay, Git and automatic updates.
 
 The integration tests use temporary projects and loopback networking. Native PDF checks need MacTeX. The updater test uses a disposable app and test signing key. See the [release procedure](docs/Architecture.md#mac-releases) for universal distribution.
 

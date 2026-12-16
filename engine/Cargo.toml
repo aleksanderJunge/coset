@@ -17,3 +17,4 @@ serde.workspace = true
 serde_json.workspace = true
 unicode-normalization = "0.1"
 ignore = "0.4"
+chacha20poly1305 = "0.10.1"

@@ -1,6 +1,7 @@
 use crate::store::{Store, PRESENCE};
-use crate::wire::{websocket_config, Control, Hello, Invite};
+use crate::wire::{endpoint, websocket_config, Control, Hello, Member};
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use coset_core::records::RecordKey;
 use coset_core::{digest, encode};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -39,9 +40,8 @@ pub struct Event {
     pub input: Input,
 }
 pub struct Link {
-    pub invite: Invite,
-    pub endpoint: String,
-    pub create_token: Option<String>,
+    pub key: RecordKey,
+    pub member: Member,
     pub home: PathBuf,
     pub slot: usize,
     pub generation: u64,
@@ -96,24 +96,24 @@ impl Link {
     async fn attempt(&self) -> Result<()> {
         let mut outgoing = self.signal.subscribe();
         let db = Store::open(&self.home)?;
-        let room = self.invite.room();
+        let room = self.key.room();
         let index = format!(
             "link:{}",
-            digest(format!("{}-{room}", self.endpoint).as_bytes())
+            digest(format!("{}-{room}", endpoint()).as_bytes())
         );
         let mut state: Progress = db.get(&index)?.unwrap_or_default();
         let (mut ws, _) = timeout(
             Duration::from_secs(12),
-            connect_async_with_config(&self.endpoint, Some(websocket_config()), true),
+            connect_async_with_config(&endpoint(), Some(websocket_config()), true),
         )
         .await
         .context("Connection timed out")??;
         let hello = Hello {
-            version: 1,
+            version: 2,
             room,
             epoch: state.epoch.clone(),
             after: state.read,
-            create: self.create_token.clone(),
+            member: self.member.clone(),
         };
         ws.send(Message::Text(serde_json::to_string(&hello)?.into()))
             .await?;
@@ -154,7 +154,7 @@ impl Link {
                         self.status(true, false, "Sending edits").await?;
                         synced = false;
                     }
-                    let packet = self.invite.seal(record.kind, &record.bytes)?;
+                    let packet = self.key.seal(record.kind, &record.bytes)?;
                     pending_bytes += packet.len();
                     waiting.push_back((encode(&packet[1..33]), record.seq, packet.len()));
                     timeout(
@@ -179,7 +179,7 @@ impl Link {
                 next=outgoing.recv()=>match next{
                     Ok(Signal::Changed)|Err(broadcast::error::RecvError::Lagged(_))=>{dirty=true;},
                     Ok(Signal::Presence(data))=>{
-                        ws.send(Message::Binary(self.invite.seal(PRESENCE,&data)?.into())).await?;
+                        ws.send(Message::Binary(self.key.seal(PRESENCE,&data)?.into())).await?;
                     }
                     Err(broadcast::error::RecvError::Closed)=>return Ok(()),
                 },
@@ -192,12 +192,20 @@ impl Link {
                         Some(Message::Binary(frame))=>{
                             ensure!(frame.len()>=8,"Incomplete relay message");
                             let seq=i64::from_be_bytes(frame[..8].try_into()?);
-                            let (kind,body)=self.invite.open(&frame[8..])?;
-                            if kind==PRESENCE{
-                                ensure!(seq==0,"Invalid presence");
-                                self.emit(Input::Presence(body)).await?;
+                            if seq==0 {
+                                let end=9+*frame.get(8).context("Missing username")? as usize;
+                                ensure!(end<=frame.len()&&end<=33,"Invalid username");
+                                let user=std::str::from_utf8(&frame[9..end])?;
+                                ensure!(crate::directory::username(user)?==user,"Invalid username");
+                                let (kind,body)=self.key.open(&frame[end..])?;
+                                ensure!(kind==PRESENCE,"Invalid presence");
+                                if let Ok(serde_json::Value::Object(mut v))=serde_json::from_slice(&body) {
+                                    v.insert("name".to_owned(),serde_json::Value::String(user.to_owned()));
+                                    self.emit(Input::Presence(serde_json::to_vec(&v)?)).await?;
+                                }
                             }else{
-                                ensure!(seq>state.read,"Out of sequence");
+                                let (kind,body)=self.key.open(&frame[8..])?;
+                                ensure!(kind!=PRESENCE&&seq>state.read,"Out of sequence");
                                 let (tx,rx)=oneshot::channel();
                                 self.emit(Input::Received{kind,body,epoch:epoch.clone(),ack:tx}).await?;
                                 rx.await??;

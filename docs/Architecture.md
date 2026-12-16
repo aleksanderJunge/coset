@@ -1,13 +1,21 @@
 # How Coset works
 
-Coset has three separate processes. The Mac app draws the editor, invokes TeX locally and displays the PDF. A per-folder service handles persistence, file changes and networking. An optional WebSocket relay keeps encrypted operations available between sessions. The editor works offline and the folder service also works without the editor.
+Coset opens to a project directory. A single server at `coset.petitnau.com` manages registration, invitations, membership and encrypted project records. The Mac app renders the editor and runs TeX. A separate service per open folder handles persistence, file changes and sync. The user can keep writing without a network connection. The app and its background service have a fixed endpoint. There is no direct peer connection or alternative server setting.
+
+## Activation and project access
+
+- The server operator generates a random 150-bit activation key locally. Only its hash is stored in the activation table. The Mac picks a private account seed before sending a registration request. In one SQLite transaction the server deletes the key and creates the account. Failure rolls back both operations. Duplicate usernames and invalid input leave the key usable.
+- The [Mac account](../mac/Coset/Account.swift) derives separate account, key agreement and per-project credentials. The account seed stays in the login Keychain. An interrupted signup can confirm the account using its independent authentication credential. The server keeps no redeemed key record.
+- [Project creation](../engine/src/records.rs) prepares a random project key and encrypts the first Automerge change locally. A transaction commits the name, owner, initial membership and ciphertext together. The first open on each Mac materializes that same draft.
+- The [directory client](../mac/Coset/Directory.swift) looks up a registered recipient by exact username. It encrypts the project key for that person using authenticated [HPKE](https://www.rfc-editor.org/rfc/rfc9180.html) through [CryptoKit](https://developer.apple.com/documentation/cryptokit/hpke). The encryption context includes project, owner and recipient. The server is trusted to associate usernames with the correct public keys.
+- Pending invitations show up in the recipient’s account. The server withholds the encrypted key and sync access until acceptance. The folder process receives only a project-specific credential and the project key. The server verifies membership when connecting and transferring records, and identifies the writer in forwarded cursor messages.
 
 ## From a keystroke to a coauthor
 
 1. The native editor applies a UTF-16 edit to an in-process Automerge replica through the [Rust bridge](../engine/src/editor.rs). Stable file IDs let cursors follow a rename. A coauthor’s range is represented by document anchors.
 2. The [agent](../sync/src/agent.rs) serializes writes for the folder and journals changes in a local SQLite database. It forwards changes to other editors and queues them for active network connections. Asset bytes travel separately, keyed by content.
 3. The [disk adapter](../sync/src/disk.rs) tracks each file’s last projected version, digest and filesystem identity. It rechecks the previous contents before replacing a file and records pending writes for crash recovery. External edits are applied to the previous disk version and merged with work since that version. Notifications trigger scans. Periodic scans catch missed notifications.
-4. The [transport](../sync/src/net.rs) records acknowledgments and resumes each connection separately. Server and direct connections can carry the same operation. Duplicate content is recognized on receipt. Selections travel as temporary presence messages and do not enter the relay history.
+4. The [transport](../sync/src/net.rs) records acknowledgments and resumes each connection separately. Duplicate content is recognized on receipt after a reconnect. Selections travel as temporary presence messages and do not enter the relay history.
 5. The receiving editor applies the changes, resolves cursor anchors and schedules local typesetting. [Fast previews](../mac/Coset/FastPreview.swift) reuse a compatible preamble. [Ordinary builds](../mac/Coset/Typesetter.swift) check the result, handle references and run BibTeX as needed. Export creates a clean build.
 
 ## Other editors
@@ -22,27 +30,29 @@ A session starts with a `hello` snapshot. Match replies to the request ID (`rid`
 {"op":"edit","id":"FILE_ID","seq":42,"start":0,"delete":0,"text":"% Draft\n","rid":3}
 ```
 
-The edit must use the latest `result.seq` and UTF-16 offsets. On a stale sequence, read again and reconcile before retrying. Use `mark` and `resolve` to translate between offsets and cursor anchors. The native editor uses the lower-level `change` operation for optimistic local edits. See [the working client tests](../tests/replicas.py) for both collaboration routes.
+The edit must use the latest `result.seq` and UTF-16 offsets. On a stale sequence, read again and reconcile before retrying. Use `mark` and `resolve` to translate between offsets and cursor anchors. The native editor uses the lower-level `change` operation for optimistic local edits. See [the working client tests](../tests/replicas.py) for the account and sync flow.
 
-The default Mac state directory is `~/Library/Application Support/Coset`. Treat it as sensitive. It contains project history, recovery copies and private invite material. Keep each shared working folder at a stable path. Use `coset status`, `pause`, `resume`, `flush` and `stop` with the folder path, or `background /path/to/folder on` to keep syncing after editor exit.
+The default Mac state directory is `~/Library/Application Support/Coset`. Treat it as sensitive. It contains project history, recovery copies and per-project credentials. Keep each shared working folder at a stable path. Use `coset status`, `pause`, `resume`, `flush` and `stop` with the folder path, or `background /path/to/folder on` to keep syncing after editor exit.
 
-## Running a relay
+## Server operations
 
-For a private local test, start the relay in an empty state directory and select `ws://127.0.0.1:7654` in Share → Server.
+The Linux service is built with `cargo build --locked --release -p coset`. The [systemd unit](../deploy/coset-relay.service) uses a dynamic user, a private state directory and a loopback listener. The [gateway](../deploy/Caddyfile) terminates TLS and forwards WebSocket upgrades for `/sync`. The gateway health check does not exercise the account service. The [relay](../sync/src/relay.rs) applies the [directory rules](../sync/src/directory.rs) on the same connection.
+
+Install the Linux binary as `/usr/local/libexec/coset-relay` and the [key command](../deploy/coset-key) as `/usr/local/sbin/coset-key` owned by root with mode `0700`. From the server’s administrative shell, run
 
 ```sh
-/path/to/coset relay --bind 127.0.0.1:7654 --store relay.sqlite --max-store-mib 160
+coset-key
 ```
 
-On Linux, build the CLI with `cargo build --locked --release -p coset`. The [systemd unit](../deploy/coset-relay.service) expects the binary at `/usr/local/libexec/coset-relay` and a strong random creation key in a root-only file at `/etc/coset-relay/create-token`. Generate 32 random bytes encoded as lowercase hex. Keep the key stable across restarts. The unit passes it as a service credential. Adapt [the Caddy site](../deploy/Caddyfile) to your own hostname, use TLS and keep the relay bound to loopback. The health path checks the gateway. Test a real join to verify the relay. Allow extra disk space for SQLite journals and backups.
+Each invocation prints one new single-use key. Give that key privately to the intended person. An unused key remains valid until claimed. There is no key generation or key listing operation available over the network. A registration key creates an account and grants no project access. The project owner still needs to invite the username.
 
-The Mac Share sheet accepts an operator key for a custom server. On a trusted operator Mac, the bundled `Coset --store-relay-key` command can also read the default server’s key from a secure pipe and save it to the login Keychain. It refuses to overwrite a different key. Coauthors only need the invite.
+Back up the active database using SQLite’s online backup interface. Include space for the write-ahead log. The current unit sets a 160 MiB database cap. When full, remote writes fail and the folder service keeps pending changes locally. Version 0.2 adds directory tables without deleting existing project records. Legacy rooms stay inaccessible from the new protocol.
 
 ### Trust and limits
 
-A [room invite](../sync/src/wire.rs) carries a random 256-bit secret and endpoints. The client derives an opaque room ID, authenticates content with XChaCha20-Poly1305 and uses keyed BLAKE3 tags for deduplication. Creating a protected room uses a separate proof bound to that room. The operator key stays out of invites. The relay can observe connection details, room IDs, frame types, sizes, timing and repeated content within a room.
+The server sees usernames, public keys, project names, membership, invitations and connection metadata. Project changes, figures and selections are encrypted on the client using XChaCha20-Poly1305. Keyed BLAKE3 tags support deduplication within a project. Members share a content key. Removing someone stops the service from sending new records to that account. It cannot retract prior downloads or rotate existing copies of the content key.
 
-The current service is designed for small groups of trusted people. The shared key does not identify individual writers. A leaked link exposes the history and grants editing access. Disconnecting leaves prior copies and stored data in place. Start a new room with a new link to restrict future collaboration. History is append-only with no automatic pruning. The service has no independent security audit. Keep a backup and inspect a project before running tools on it.
+The service has no independent security audit. Use trusted coauthors, keep backups, and inspect projects before running external tools. A lost Mac Keychain cannot be recovered through a new activation key. The preview has no account recovery or automatic history pruning.
 
 ## Mac releases
 

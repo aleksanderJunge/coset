@@ -356,12 +356,16 @@ impl Agent {
                 self.scan()?;
                 Ok(self.status())
             }
-            "share" | "join" | "pause" | "resume" | "invite" | "disconnect" | "background" => {
-                if op == "share" || op == "join" {
-                    self.scan()?
-                }
-                if op == "share" {
-                    self.folder.ensure_shareable()?
+            "attach" | "pause" | "resume" | "disconnect" | "background" => {
+                if op == "attach" {
+                    self.scan()?;
+                    if self.sharing.config.is_none() {
+                        ensure!(
+                            fs::read_dir(&self.folder.root)?
+                                .all(|e| e.is_ok_and(|e| e.file_name() == ".DS_Store")),
+                            "Choose an empty folder for a shared project."
+                        );
+                    }
                 }
                 let value = self
                     .sharing

@@ -37,7 +37,7 @@ fi
 cp mac/Info.plist "$app/Info.plist"
 if [[ "$id" != studio.coset.editor ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $id" "$app/Info.plist"
-    for property in CFBundleURLTypes CFBundleDocumentTypes SUFeedURL; do
+    for property in CFBundleDocumentTypes SUFeedURL; do
         /usr/libexec/PlistBuddy -c "Delete :$property" "$app/Info.plist"
     done
 fi
@@ -58,6 +58,9 @@ for arch in "${archs[@]}"; do
     if [[ "$id" == studio.coset.editor ]]; then
         cargo build --locked --release --target "$rustarch-apple-darwin"
         rust="$PWD/target/$rustarch-apple-darwin/release"
+    elif [[ "$id" == studio.coset.checks ]]; then
+        cargo build --locked --release --features loopback-tests --target-dir .build/check-service
+        rust="$PWD/.build/check-service/release"
     else
         cargo build --locked --release
         rust="$PWD/target/release"

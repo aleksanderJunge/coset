@@ -115,7 +115,9 @@ final class ServiceClient {
     var connected = false
 
     static var tool: URL {
-        if let path = ProcessInfo.processInfo.environment["COSET_TOOL"] { return URL(fileURLWithPath: path) }
+        #if COSET_QA
+            if let path = ProcessInfo.processInfo.environment["COSET_TOOL"] { return URL(fileURLWithPath: path) }
+        #endif
         return Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/coset")
     }
     init(root: URL) { self.root = root }
