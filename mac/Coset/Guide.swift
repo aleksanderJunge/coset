@@ -7,7 +7,7 @@ struct Guide: View {
         case share = "Collaboration"
         case files = "Local files"
         case latex = "Preview"
-        case git = "Git"
+        case git = "Branches & Git"
         case vim = "Vim mode"
         case keys = "Shortcuts"
         case about = "About Coset"
@@ -101,24 +101,48 @@ struct Guide: View {
             )
             block(
                 "Follow a coauthor",
-                "Click a coauthor’s initial to find their cursor. Names and selections are temporary. To keep syncing after quitting, enable background sync in People. The menu bar controls active folders."
+                "Click a coauthor’s initial to find their cursor. Cursor positions and selections are temporary. To keep syncing after quitting, enable background sync in People. The menu bar controls active folders."
             )
             block(
                 "Offline and removal",
-                "Keep writing offline. Coset rejoins the same service when your connection returns. Removing a member stops future sync. Files and history already on their Mac remain there."
+                "Keep writing offline. Pending changes are saved on this Mac and awaiting confirmation from the server. Open People to check upload status. Removing a member stops future sync. Their existing copies remain on their Mac."
             )
         case .files:
             block(
+                "Browse a whole project",
+                "Choose File → Project History (⇧⌘H). Select a version and a source or figure. Use Compare with to see another version, or Save Folder Copy for a private copy. Shared versions appear in server order. The writing app records the author’s username. If another account uploaded the change, it can appear as via @username."
+            )
+            block(
+                "See who wrote a line",
+                "Choose View → Show Line Authors (⌃⌘A). Click a name or colored bar for the exact edit, or press ⌃⌘I at the caret. A +1 means you can choose between two contributors. The margin follows the text still on the line. Look in File History for deletions. Older edits can show an anonymous session. One writer can have several sessions."
+            )
+            block(
+                "Name a draft",
+                "Use Name Version for a milestone such as a submission. Choose the selected version or the current project. Shared names appear for all writers after sync. Use Named to find them."
+            )
+            block(
+                "Find an earlier version of one file",
+                "Choose File → Show History or click the clock above the editor. Previous revision shows what changed in an edit or group. Use Before and After to read the surrounding text. Expand a group to see each step, even when the file returned to the same text. Turn off Group edits to see every revision. Save Private Copy keeps the selected version in Recovered Files."
+            )
+            block(
+                "Restore a passage",
+                "Pick a version containing the passage and compare with Current file. Red lines would be removed and green lines added. Choose Result to preview just the checked changes. Restore Selection creates a new edit that syncs to coauthors. If the file changes while you read, choose Compare Again and review the new differences."
+            )
+            block(
                 "Edit with other tools",
-                "Coset merges outside edits with concurrent changes using the last version it wrote to disk. When another editor warns that a file has changed, compare or reload it before saving. Saving a stale buffer can undo newer edits."
+                "Coset normally imports outside edits automatically. If your other editor warns that the file has changed, compare or reload before saving. Coset can’t detect every outdated copy."
+            )
+            block(
+                "Review an external save",
+                "When a save appears to undo recent work, Coset keeps it private and puts the current version back on disk. Choose Compare Changes to apply just the edits you want, or Keep Current to leave the shared file alone. Reload in the other editor before continuing."
             )
             block(
                 "Choose what to include",
                 "Start with a dedicated folder. Put exclusions in .cosetignore before opening it. Dotfiles, .git, standard build folders and common LaTeX outputs stay local. Review the file list before sharing. Excluding a file later cannot erase its history."
             )
             block(
-                "Recover a version",
-                "When a shared deletion removes a file or binary edits collide, Coset keeps recoverable copies locally. Use Settings → Show Recovered Files. Make a separate backup of important work."
+                "Recover a deleted file",
+                "In Project History, choose a version with the file and select Restore File. A deleted file can return at its old path if that path is free. For a binary conflict, try Settings → Show Recovered Files. Keep independent backups."
             )
             block(
                 "Keep folders independent",
@@ -143,8 +167,16 @@ struct Guide: View {
             )
         case .git:
             block(
+                "Work on separate drafts",
+                "Click the branch beside the project title or choose File → Live Branches. New Branch starts from the current live version, including uncommitted edits. Everyone in the project can open it. Your coauthors stay on their branches until they switch."
+            )
+            block(
+                "Switch in Coset",
+                "With Git, Coset checks out the corresponding local branch, creating it from your current commit if needed. Then it loads the latest downloaded live files. Switching back to main restores your original Git branch with its live edits. You can also use live branches without Git."
+            )
+            block(
                 "Keep a milestone",
-                "Open the branch icon in the sidebar. Use your existing repository or choose Initialize Repository. Review the changes, select files, enter a message and commit locally."
+                "Open View → Source Control. Use your existing repository or initialize one on main. Review the changes, select files, enter a message and commit locally. Make the first commit before switching Git branches."
             )
             block(
                 "Respect the staging area",
@@ -155,8 +187,12 @@ struct Guide: View {
                 "Configure a Git remote and credentials with your usual tool. Push sends local commits to that remote. Pull requires a clean working tree and fast-forwards only. The resulting edits enter the shared draft."
             )
             block(
+                "Using other tools",
+                "Save external edits before switching and reload the files afterward. Switching in Terminal pauses Coset until you return to the original checkout. Pulling, reverting or resetting that same branch can change the shared paper. For private experiments, use a worktree outside the project folder."
+            )
+            block(
                 "Know what travels",
-                "The live session transfers supported working files. The .git directory, credentials, branches and commit history stay on your Mac unless you explicitly use Git to share them."
+                "Coset syncs live drafts and supported working files. The .git directory, credentials, Git references and commit history stay on your Mac unless you explicitly use Git to share them. Live branches do not merge automatically."
             )
         case .vim:
             block(

@@ -29,7 +29,10 @@ pub fn initialize(db: &Connection) -> Result<()> {
             room TEXT NOT NULL REFERENCES projects(room), username TEXT NOT NULL REFERENCES accounts(username),
             sealed TEXT NOT NULL, access_hash TEXT, invited INTEGER NOT NULL,
             PRIMARY KEY(room,username));
-        CREATE INDEX IF NOT EXISTS inbox ON members(username,invited);")?;
+        CREATE INDEX IF NOT EXISTS inbox ON members(username,invited);
+        CREATE TABLE IF NOT EXISTS frame_info(
+            seq INTEGER PRIMARY KEY REFERENCES frames(seq), received INTEGER NOT NULL,
+            uploader TEXT NOT NULL);")?;
     Ok(())
 }
 
@@ -40,10 +43,7 @@ pub fn username(s: &str) -> Result<String> {
         .unwrap_or(s.trim())
         .to_ascii_lowercase();
     ensure!(
-        (3..=24).contains(&s.len())
-            && s.as_bytes()[0].is_ascii_alphabetic()
-            && s.bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'),
+        coset_core::authorship::valid_username(&s),
         "Use 3–24 letters, numbers or underscores. Start with a letter."
     );
     Ok(s)
@@ -209,6 +209,17 @@ fn create(db: &Connection, v: &Value, who: &str, room: &str) -> Result<()> {
     db.execute(
         "INSERT INTO frames(room,tag,data) VALUES(?,?,?)",
         params![room, &first[1..33], first],
+    )?;
+    record_receipt(db, who)?;
+    Ok(())
+}
+
+/// Called only after inserting a new frame, in the same SQLite transaction.
+/// A duplicate or a surviving peer's replay must never rewrite a receipt.
+pub(crate) fn record_receipt(db: &Connection, username: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO frame_info(seq,received,uploader) VALUES(?,?,?)",
+        params![db.last_insert_rowid(), crate::store::now_ms(), username],
     )?;
     Ok(())
 }

@@ -1,16 +1,22 @@
 //! Bidirectional, ordinary-file projection. Filesystem notifications only
 //! schedule scans: correctness never depends on receiving every event.
-use crate::store::{Store, ASSET, CHANGE, MAX_ASSET};
+use crate::store::{Origin, Store, ASSET, CHANGE, MAX_ASSET};
 use anyhow::{bail, ensure, Context, Result};
 use coset_core::paths::{file_type, Policy};
-use coset_core::{check_path, digest, path_key, variant, File, Replica, Version};
+use coset_core::{check_path, digest, path_key, variant, Replica, Version};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
+
+mod checkout;
+mod live;
+mod local_git;
+mod review;
 
 const TEXT_LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +45,10 @@ struct Base {
     version: Version,
     stamp: Option<Stamp>,
     asset: bool,
+    #[serde(default)]
+    through: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Version>,
 }
 #[derive(Clone, Debug)]
 struct Seen {
@@ -101,14 +111,6 @@ fn read_checked(path: &Path, asset: bool) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn read_head(root: &Path) -> Option<String> {
-    let git = root.join(".git");
-    if !fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir()) {
-        return None;
-    }
-    let head = read_checked(&git.join("HEAD"), false).ok()?;
-    Some(String::from_utf8_lossy(&head).trim().to_owned())
-}
 pub fn mkdir_private(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let m = fs::symlink_metadata(dir)?;
@@ -119,7 +121,7 @@ pub fn mkdir_private(dir: &Path) -> Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
-fn target(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
+pub(crate) fn target(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
     check_path(path)?;
     let mut parent = root.to_path_buf();
     let mut parts = path.split('/').peekable();
@@ -164,11 +166,18 @@ impl Workspace {
             "The service database cannot be inside the project"
         );
         let store = Store::open(home)?;
-        if let Some(existing) = store.get::<PathBuf>("root")? {
-            ensure!(existing == root, "Wrong replica folder")
+        if let Some(existing) = store.get::<Value>("root")? {
+            // Older helpers only understand a single draft. They must fail
+            // closed before opening a folder displaying an alternate branch.
+            let path = existing
+                .as_str()
+                .or_else(|| existing["liveRoot"].as_str())
+                .context("Unknown replica format")?;
+            ensure!(Path::new(path) == root, "Wrong replica folder")
         } else {
             store.set("root", &root)?
         }
+        store.verify_branch(store.branch_id())?;
         let doc = store.load()?;
         let projected = store.get("projection")?.unwrap_or_default();
         let meta = fs::metadata(&root)?;
@@ -189,27 +198,17 @@ impl Workspace {
             policy,
             warnings: vec![],
         };
-        w.recover_intent()?;
-        Ok(w)
-    }
-    pub fn check_branch(&self) -> Result<()> {
-        let meta = fs::symlink_metadata(&self.root)?;
-        ensure!(
-            meta.is_dir() && (meta.dev(), meta.ino()) == self.root_id,
-            "Project folder was moved or replaced"
-        );
-        if let Some(head) = read_head(&self.root) {
-            if let Some(stored) = self.store.get::<String>("branch")? {
-                ensure!(
-                    stored == head,
-                    "Git checkout changed. Return to {} to resume this workspace.",
-                    stored.trim_start_matches("ref: refs/heads/")
-                );
-            } else {
-                self.store.set("branch", &head)?;
-            }
+        // A pending write belongs to the pinned branch. Reconcile will
+        // retry recovery when the user returns to that branch.
+        if w.switch_pending()? {
+            // If another tool changed a file while we were down, stay paused
+            // and let the user resolve it. Never fall into ordinary import.
+            let _ = w.recover_switch();
         }
-        Ok(())
+        if w.check_branch().is_ok() {
+            w.recover_intent()?;
+        }
+        Ok(w)
     }
     pub fn rules(&self) -> &str {
         &self.policy.rules
@@ -225,38 +224,62 @@ impl Workspace {
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
-        let files = self.doc.entries()?;
+        self.checked_files().map(|_| ())
+    }
+    fn checked_files(&self) -> Result<Vec<coset_core::File>> {
+        Self::validate_document(&self.doc)
+    }
+    fn validate_document(doc: &Replica) -> Result<Vec<coset_core::File>> {
+        let files = doc.entries()?;
         ensure!(files.len() <= 10_000, "Project exceeds 10,000 files");
-        for f in files {
+        for f in &files {
             ensure!(
                 !Policy::reserved(&f.path) && file_type(&f.path) == Some(!f.is_text()),
                 "Unsupported or mismatched file type: {}",
                 f.path
             );
-            if f.is_text() && self.doc.length(&f.id)? > TEXT_LIMIT / 3 {
+            if f.is_text() && doc.length(&f.id)? > TEXT_LIMIT / 3 {
                 ensure!(
-                    self.doc.text(&f.id)?.len() <= TEXT_LIMIT,
+                    doc.text(&f.id)?.len() <= TEXT_LIMIT,
                     "Source file too large: {}",
                     f.path
                 )
             }
         }
-        Ok(())
+        Ok(files)
     }
     /// Store the accepted bytes exactly once. Rebuild the in-memory copy from
     /// the last durable state if a malformed client or a disk error interrupts it.
     pub fn receive(&mut self, kind: u8, bytes: &[u8], source: Option<&str>) -> Result<bool> {
+        self.record(kind, bytes, source.map_or(Origin::Local, Origin::Remote))
+    }
+    pub(crate) fn record(&mut self, kind: u8, bytes: &[u8], origin: Origin<'_>) -> Result<bool> {
         if self.store.contains(kind, &digest(bytes))? {
             return Ok(false);
         }
         if kind == ASSET {
-            return self.store.append(kind, bytes, source);
+            return self.store.commit_event(kind, bytes, origin, &[]);
         }
         ensure!(kind == CHANGE && !bytes.is_empty(), "Invalid edit");
         let result = (|| -> Result<bool> {
+            let before = if matches!(origin, Origin::Remote(_)) && !self.projected.is_empty() {
+                self.doc
+                    .entries()?
+                    .into_iter()
+                    .filter(|f| f.is_text())
+                    .map(|f| (f.id, f.revision))
+                    .collect::<HashMap<_, _>>()
+            } else {
+                HashMap::new()
+            };
             self.doc.receive(bytes)?;
-            self.validate()?;
-            self.store.append(kind, bytes, source)
+            let after = self.checked_files()?;
+            let touched = after
+                .iter()
+                .filter(|f| f.is_text() && before.get(&f.id).is_some_and(|rev| *rev != f.revision))
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>();
+            self.store.commit_event(kind, bytes, origin, &touched)
         })();
         if result.is_err() {
             self.doc = self.store.load()?;
@@ -357,6 +380,7 @@ impl Workspace {
             s.path
         );
         if s.asset {
+            self.check_branch()?;
             self.store.append(ASSET, &data, None)?;
         }
         Ok(data)
@@ -369,6 +393,15 @@ impl Workspace {
             .filter(|s| s.hash != base.hash)
             .map(|s| self.read_seen(s))
             .transpose()?;
+        self.check_branch()?;
+        if let (Some(observed), Some(bytes)) = (seen, data.as_deref()) {
+            if !observed.asset
+                && observed.path == base.path
+                && self.hold_if_needed(id, base, observed, bytes)?
+            {
+                return Ok(());
+            }
+        }
         let (version, bytes) = self.doc.edit_at(&base.version, |external| {
             let Some(s) = seen else {
                 return external.remove(id);
@@ -386,7 +419,7 @@ impl Workspace {
             Ok(())
         })?;
         if !bytes.is_empty() {
-            self.receive(CHANGE, &bytes, None)?;
+            self.record(CHANGE, &bytes, Origin::External)?;
         }
         if let Some(s) = seen {
             self.projected.insert(
@@ -397,6 +430,8 @@ impl Workspace {
                     version,
                     stamp: Some(s.stamp.clone()),
                     asset: s.asset,
+                    through: base.through,
+                    earlier: base.earlier.clone(),
                 },
             );
         } else {
@@ -413,6 +448,7 @@ impl Workspace {
             .collect();
         let mut seen = BTreeMap::new();
         self.discover(&self.root, &known, &mut seen)?;
+        self.check_branch()?;
         let mut new: HashSet<_> = seen
             .keys()
             .filter(|k| !known.contains_key(*k))
@@ -492,11 +528,14 @@ impl Workspace {
             };
             bases.push((id, s));
         }
+        self.check_branch()?;
+        changes.mark_external();
         let bytes = changes.delta(&version)?;
         if !bytes.is_empty() {
-            self.receive(CHANGE, &bytes, None)?;
+            self.record(CHANGE, &bytes, Origin::External)?;
         }
         let latest = self.doc.version();
+        let through = self.store.latest()?;
         for (id, s) in bases {
             self.projected.insert(
                 id,
@@ -506,23 +545,40 @@ impl Workspace {
                     version: latest.clone(),
                     stamp: Some(s.stamp),
                     asset: s.asset,
+                    through,
+                    earlier: vec![],
                 },
             );
         }
         self.store.set("projection", &self.projected)?;
         Ok(())
     }
-    fn backup(&self, path: &str, bytes: &[u8]) -> Result<()> {
+    fn recovered_path(&self, path: &str, hash: &str) -> Result<PathBuf> {
         let root = self.home.join("Recovered");
         mkdir_private(&root)?;
         let name = Path::new(path)
             .file_name()
             .context("Missing file name")?
             .to_string_lossy();
-        let dest = root.join(format!("{}-{}", &digest(bytes)[..12], name));
-        if !dest.exists() {
-            fs::write(dest, bytes)?;
+        let tag = hash.get(..12).context("Invalid recovery digest")?;
+        ensure!(
+            tag.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid recovery digest"
+        );
+        Ok(root.join(format!("{tag}-{name}")))
+    }
+    fn backup(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        let dest = self.recovered_path(path, &digest(bytes))?;
+        if !dest.try_exists()? {
+            let mut stage = NamedTempFile::new_in(dest.parent().unwrap())?;
+            stage.write_all(bytes)?;
+            stage.as_file_mut().sync_all()?;
+            stage.persist_noclobber(&dest)?;
         }
+        ensure!(
+            read_checked(&dest, true)? == bytes,
+            "Could not verify the recovery copy"
+        );
         Ok(())
     }
     fn retire(&self, base: &Base) -> Result<()> {
@@ -545,51 +601,54 @@ impl Workspace {
                 "File changed while retiring"
             );
         }
+        self.check_branch()?;
         fs::remove_file(full)?;
         Ok(())
     }
     fn write_file(
         &mut self,
-        f: &File,
+        id: &str,
         bytes: &[u8],
         mut base: Base,
         prev: Option<Base>,
     ) -> Result<Base> {
-        let path = target(&self.root, &f.path, true)?;
+        let path = target(&self.root, &base.path, true)?;
         let mut tmp = NamedTempFile::new_in(path.parent().unwrap())?;
         tmp.write_all(bytes)?;
         tmp.as_file_mut().sync_data()?;
         self.store.set(
             "writing",
             &Intent {
-                id: f.id.clone(),
+                id: id.to_owned(),
                 next: base.clone(),
                 previous: prev.clone(),
             },
         )?;
         if let Some(old) = prev
             .as_ref()
-            .filter(|old| path_key(&old.path) == path_key(&f.path))
+            .filter(|old| path_key(&old.path) == path_key(&base.path))
         {
             let previous = read_checked(&path, old.asset)?;
             ensure!(
                 digest(&previous) == old.hash,
                 "{} changed before save. Retrying.",
-                f.path
+                base.path
             );
             let mode = fs::symlink_metadata(&path)?.permissions().mode() & 0o777;
             tmp.as_file_mut()
                 .set_permissions(fs::Permissions::from_mode(mode))?;
+            self.check_branch()?;
             tmp.persist(&path)?;
         } else {
+            self.check_branch()?;
             tmp.persist_noclobber(&path)
-                .with_context(|| format!("Will not overwrite an existing {}", f.path))?;
+                .with_context(|| format!("Will not overwrite an existing {}", base.path))?;
             if let Some(old) = &prev {
                 self.retire(old)?
             }
         }
         base.stamp = Some(Stamp::new(&fs::metadata(path)?));
-        self.projected.insert(f.id.clone(), base.clone());
+        self.projected.insert(id.to_owned(), base.clone());
         self.store.set("projection", &self.projected)?;
         self.store.delete("writing")?;
         Ok(base)
@@ -597,6 +656,7 @@ impl Workspace {
     fn project(&mut self) -> Result<()> {
         let files = self.doc.entries()?;
         let version = self.doc.version();
+        let through = self.store.latest()?;
         let mut destinations = HashMap::new();
         for f in &files {
             destinations.insert(path_key(&f.path), f.id.as_str());
@@ -674,8 +734,10 @@ impl Workspace {
                 version: version.clone(),
                 stamp: None,
                 asset: f.blob.is_some(),
+                through,
+                earlier: self.prior_versions(&f.id, prior.as_ref())?,
             };
-            self.write_file(&f, &data, base, prior)?;
+            self.write_file(&f.id, &data, base, prior)?;
         }
         Ok(())
     }

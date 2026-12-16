@@ -72,7 +72,13 @@ extension Data {
 /// UI-thread replica. No I/O, locks or networking on the edit path.
 final class Replica {
     private let core = coset_create()
+    private var writer = ""
     deinit { coset_destroy(core) }
+    func setWriter(_ name: String) throws {
+        guard name != writer else { return }
+        _ = try call(["op": "setWriter", "username": name])
+        writer = name
+    }
     func call(_ request: JSON) throws -> JSON {
         let data = try JSONSerialization.data(withJSONObject: request)
         let response = String(decoding: data, as: UTF8.self).withCString { coset_call(core, $0) }
@@ -110,6 +116,9 @@ final class ServiceClient {
     private var retry = 0
     private var active = true
     private var next = 0
+    // Capture the branch when a request is made, before it joins the write
+    // queue. Only a snapshot can move this connection to a different draft.
+    private var branchID = ""
     private var callbacks: [Int: (Result<JSON, Error>) -> Void] = [:]
     var received: ((JSON) -> Void)?
     var disconnected: ((String) -> Void)?
@@ -170,10 +179,11 @@ final class ServiceClient {
         case "hello":
             connected = true
             retry = 0
-            // Sparkle replaces the bundle while a 0.2 background agent may
+            branchID = message.obj("status").obj("live").str("id")
+            // Sparkle replaces the bundle while an older background agent may
             // still own this socket. Let it checkpoint and exit before the
             // new app replays any unsent edits. Try at most once per window.
-            if retiringGeneration == nil, message.obj("status")["diskVersion"] == nil {
+            if retiringGeneration == nil, message.obj("status").int("diskVersion") < 7 {
                 retiringGeneration = token
                 send(["op": "stop"])
                 connected = false
@@ -182,7 +192,11 @@ final class ServiceClient {
         case "reply":
             if let complete = callbacks.removeValue(forKey: message.int("rid")) {
                 if message.flag("ok") {
-                    complete(.success(message.obj("result")))
+                    let result = message.obj("result")
+                    if result.str("type") == "hello" {
+                        branchID = result.obj("status").obj("live").str("id")
+                    }
+                    complete(.success(result))
                 } else {
                     complete(.failure(CosetError(message.str("error"))))
                 }
@@ -211,6 +225,7 @@ final class ServiceClient {
             return
         }
         var packet = request
+        packet["branchID"] = branchID
         if let reply {
             next += 1
             callbacks[next] = reply

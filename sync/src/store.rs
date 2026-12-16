@@ -6,7 +6,14 @@ use coset_core::{digest, Replica};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 pub use coset_core::records::{ASSET, CHANGE, MAX_ASSET, MAX_CHANGE, PRESENCE};
 
@@ -16,7 +23,15 @@ pub struct Record {
     pub kind: u8,
     pub bytes: Vec<u8>,
 }
-pub struct Store(pub Connection);
+pub struct Store(pub Connection, pub(crate) String);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Origin<'a> {
+    Local,
+    Remote(&'a str),
+    External,
+    Restore(Option<&'a str>),
+}
 
 impl Store {
     pub fn open(home: &Path) -> Result<Self> {
@@ -33,9 +48,32 @@ impl Store {
                 source TEXT,
                 UNIQUE(kind,hash)
             );
+            CREATE INDEX IF NOT EXISTS local_events ON events(seq) WHERE source IS NULL;
+            CREATE TABLE IF NOT EXISTS event_info (
+                seq INTEGER PRIMARY KEY REFERENCES events(seq),
+                recorded INTEGER NOT NULL,
+                origin TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS shared_order (
+                position INTEGER PRIMARY KEY,
+                event INTEGER UNIQUE NOT NULL REFERENCES events(seq),
+                received INTEGER, uploader TEXT
+            );
+            CREATE TABLE IF NOT EXISTS reviews (
+                token TEXT PRIMARY KEY, id TEXT NOT NULL, path TEXT NOT NULL,
+                hash TEXT NOT NULL, recorded INTEGER NOT NULL,
+                UNIQUE(id,path,hash)
+            );
+            CREATE TABLE IF NOT EXISTS incoming_files (
+                id TEXT PRIMARY KEY, seq INTEGER NOT NULL REFERENCES events(seq)
+            );
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL,data BLOB NOT NULL);")?;
-        Ok(Self(c))
+        crate::branches::initialize(&c)?;
+        let mut store = Self(c, String::new());
+        store.1 = store.get("live_branch")?.unwrap_or_default();
+        crate::branches::select_history(&store.0, &store.1)?;
+        Ok(store)
     }
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let opt: Option<String> = self
@@ -60,7 +98,63 @@ impl Store {
             .0
             .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?)
     }
+    /// The relay's order differs from local insertion order after offline
+    /// writing. Map positions to existing rows without duplicating their data.
+    pub(crate) fn shared_through(&self) -> Result<i64> {
+        Ok(self.0.query_row(
+            "SELECT coalesce(max(position),0) FROM shared_order",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn reset_order(&self, epoch: &str) -> Result<()> {
+        self.0.execute("DELETE FROM shared_order", [])?;
+        self.set("shared_epoch", &epoch)?;
+        // Give in-flight readers a way to recognize even a same-epoch rebuild.
+        self.set("shared_generation", &coset_core::uid())
+    }
+
+    pub(crate) fn map_receipt(
+        &self,
+        position: i64,
+        kind: u8,
+        hash: &str,
+        receipt: Option<&crate::wire::Receipt>,
+    ) -> Result<()> {
+        let added = self.0.execute(
+            "INSERT INTO shared_order(position,event,received,uploader)
+             SELECT ?,seq,?,? FROM events WHERE kind=? AND hash=?",
+            params![
+                position,
+                receipt.map(|r| r.received),
+                receipt.map(|r| r.uploaded_by.as_str()),
+                kind,
+                hash
+            ],
+        )?;
+        ensure!(added == 1, "Missing change for server receipt");
+        Ok(())
+    }
+
     pub fn contains(&self, kind: u8, hash: &str) -> Result<bool> {
+        if kind == CHANGE && !self.1.is_empty() {
+            // Look up a single candidate digest first. A full live_events
+            // scan here would revisit the entire fork on every keystroke.
+            return Ok(self.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM live_edits WHERE branch=?1 AND hash=?2)
+                    OR EXISTS(SELECT 1 FROM live_inherited b JOIN events e ON e.hash=b.packet
+                        WHERE b.branch=?1 AND b.packet=?2 AND e.kind=1)
+                    OR EXISTS(SELECT 1 FROM live_edits d JOIN events e ON e.seq=d.seq
+                        JOIN live_inherited b ON b.packet=e.hash AND b.branch=?1 WHERE d.hash=?2)",
+                params![self.1, hash],
+                |r| r.get(0),
+            )?);
+        }
+        self.contains_packet(kind, hash)
+    }
+
+    pub(crate) fn contains_packet(&self, kind: u8, hash: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE kind=? AND hash=?)",
             params![kind, hash],
@@ -82,23 +176,97 @@ impl Store {
             .optional()?)
     }
     pub fn append(&self, kind: u8, bytes: &[u8], source: Option<&str>) -> Result<bool> {
+        self.commit_event(
+            kind,
+            bytes,
+            source.map_or(Origin::Local, Origin::Remote),
+            &[],
+        )
+    }
+
+    pub(crate) fn commit_event(
+        &self,
+        kind: u8,
+        bytes: &[u8],
+        origin: Origin<'_>,
+        incoming_files: &[&str],
+    ) -> Result<bool> {
+        if kind == CHANGE && !self.1.is_empty() {
+            let packet = self.wrap_edit(bytes)?;
+            return self.commit_packet(ASSET, &packet, origin, incoming_files);
+        }
+        self.commit_packet(kind, bytes, origin, incoming_files)
+    }
+
+    pub(crate) fn commit_packet(
+        &self,
+        kind: u8,
+        bytes: &[u8],
+        origin: Origin<'_>,
+        incoming_files: &[&str],
+    ) -> Result<bool> {
         ensure!(matches!(kind, CHANGE | ASSET), "Invalid persistent record");
         ensure!(
             bytes.len() <= if kind == ASSET { MAX_ASSET } else { MAX_CHANGE },
             "Record too large"
         );
-        Ok(self.0.execute(
+        // Metadata describes receipt on this Mac, never an inferred author or
+        // time of composition. Old helpers can continue inserting just events.
+        let (source, label) = match origin {
+            Origin::Local => (None, "local"),
+            Origin::External => (None, "external"),
+            Origin::Remote(epoch) => (Some(epoch), "remote"),
+            Origin::Restore(_) => (None, "restore"),
+        };
+        let tx = self.0.unchecked_transaction()?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO events(kind,hash,data,source) VALUES(?,?,?,?)",
             params![kind, digest(bytes), bytes, source],
-        )? != 0)
+        )? != 0;
+        let seq = tx.last_insert_rowid();
+        let branch_change = if inserted && kind == ASSET {
+            self.index_packet(seq, bytes)?
+        } else {
+            false
+        };
+        if inserted && (kind == CHANGE || branch_change) {
+            tx.execute(
+                "INSERT INTO event_info(seq,recorded,origin) VALUES(?,?,?)",
+                params![seq, now_ms(), label],
+            )?;
+            for id in incoming_files {
+                tx.execute(
+                    "INSERT INTO incoming_files(id,seq) VALUES(?,?)
+                            ON CONFLICT(id) DO UPDATE SET seq=excluded.seq",
+                    params![id, seq],
+                )?;
+            }
+        }
+        if let Origin::Restore(Some(token)) = origin {
+            ensure!(
+                inserted && tx.execute("DELETE FROM reviews WHERE token=?", [token])? == 1,
+                "The proposed save has already been reviewed."
+            );
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
     pub fn load(&self) -> Result<Replica> {
-        let checkpoint: Option<(i64, Vec<u8>)> = self
-            .0
-            .query_row("SELECT seq,data FROM snapshot WHERE id=1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
+        let checkpoint: Option<(i64, Vec<u8>)> = if self.1.is_empty() {
+            self.0
+                .query_row("SELECT seq,data FROM snapshot WHERE id=1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?
+        } else {
+            self.0
+                .query_row(
+                    "SELECT seq,data FROM live_snapshots WHERE branch=?",
+                    [&self.1],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+        };
         let (seq, mut doc) = match checkpoint {
             Some((seq, data)) => (
                 seq,
@@ -108,7 +276,7 @@ impl Store {
         };
         let mut stmt = self
             .0
-            .prepare("SELECT data FROM events WHERE seq>? AND kind=1 ORDER BY seq")?;
+            .prepare("SELECT data FROM live_events WHERE seq>? ORDER BY seq")?;
         let iter = stmt.query_map([seq], |r| r.get::<_, Vec<u8>>(0))?;
         for bytes in iter {
             doc.receive(&bytes?)
@@ -121,6 +289,13 @@ impl Store {
             return Ok(());
         }
         let seq = self.latest()?;
+        if !self.1.is_empty() {
+            self.0.execute(
+                "INSERT OR REPLACE INTO live_snapshots(branch,seq,data) VALUES(?,?,?)",
+                params![self.1, seq, doc.snapshot()],
+            )?;
+            return Ok(());
+        }
         self.0.execute(
             "INSERT OR REPLACE INTO snapshot(id,seq,data) VALUES(1,?,?)",
             params![seq, doc.snapshot()],

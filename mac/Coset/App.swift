@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
 
 @main
 enum Application {
+    #if COSET_NIGHTLY
+        static let nightlyLabel = "Nightly " + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
+    #endif
     static var testing: Bool {
         #if COSET_QA
             return CommandLine.arguments.contains("--integration")
@@ -44,7 +47,7 @@ final class ProjectWindow: NSWindowController, NSWindowDelegate {
             defer: false)
         super.init(window: w)
         #if COSET_NIGHTLY
-            w.title = p.name + " — Coset Nightly"
+            w.title = p.name + " — Coset " + Application.nightlyLabel
         #else
             w.title = p.name + " — Coset"
         #endif
@@ -173,7 +176,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             }
             if let p = self.windows.map(\.project)
                 .first(where: {
-                    $0.dirty || $0.exporting || $0.git.busy || $0.editor?.hasMarkedText() == true
+                    $0.dirty || $0.exporting || $0.git.busy || $0.switchingBranch || $0.editor?.hasMarkedText() == true
                         || !$0.syncError.isEmpty
                 })
             {
@@ -337,10 +340,11 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         if panel.runModal() == .OK, let url = panel.url { handleURL(url) }
     }
     func addFiles(_ p: Project) {
+        guard !p.checkoutBlocked else { p.notify(p.syncError); return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.prompt = "Add Files"
-        guard panel.runModal() == .OK else { return }
+        guard panel.runModal() == .OK, !p.checkoutBlocked else { return }
         do {
             for url in panel.urls {
                 let name = url.lastPathComponent
@@ -388,6 +392,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         case "recent": if let path = item.toolTip { open(URL(fileURLWithPath: path)) }
         default:
             guard let p = current else { return }
+            guard !p.switchingBranch else { return }
             switch action {
             case "newFile":
                 p.targetID = ""
@@ -395,6 +400,13 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             case "add": addFiles(p)
             case "finder": p.reveal()
             case "save": p.saveNow()
+            case "history": p.showHistory(p.activeID)
+            case "lineAuthors":
+                p.showLineAuthors.toggle()
+                if p.showLineAuthors && p.layout == .paper { p.layout = .split }
+            case "inspectLine": p.editor?.authorRuler?.inspectCurrentLine()
+            case "timeline": p.showProjectHistory()
+            case "branches": p.showLiveBranches()
             case "export": p.export()
             case "share": p.sheet = .share
             case "settings": p.sheet = .settings
@@ -485,6 +497,9 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         add(file, "Close Tab", "closeTab", "w")
         system(file, "Close Window", "performClose:", "W")
         add(file, "Save", "save", "s")
+        add(file, "Show History…", "history")
+        add(file, "Project History…", "timeline", "h", [.command, .shift])
+        add(file, "Live Branches…", "branches")
         add(file, "Export PDF…", "export", "e", [.command, .shift])
         add(file, "Print…", "print", "p")
         let edit = menu("Edit")
@@ -512,11 +527,14 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateVimItem), name: VimSettings.changed, object: nil)
         let view = menu("View")
+        view.delegate = self
         add(view, "Toggle Sidebar", "sidebar", "s", [.command, .option])
         add(view, "Source Only", "source", "1")
         add(view, "Source and PDF", "split", "2")
         add(view, "PDF Only", "preview", "3")
         add(view, "Source Control", "git", "g", [.control, .command])
+        add(view, "Show Line Authors", "lineAuthors", "a", [.control, .command])
+        add(view, "Inspect Line Changes…", "inspectLine", "i", [.control, .command])
         add(view, "Larger Text", "increase", "=")
         add(view, "Smaller Text", "decrease", "-")
         let build = menu("Typeset")
@@ -536,6 +554,12 @@ final class CosetApp: NSObject, NSApplicationDelegate {
 }
 extension CosetApp: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if let item = menu.items.first(where: { $0.representedObject as? String == "lineAuthors" }) {
+            item.title = current?.showLineAuthors == true ? "Hide Line Authors" : "Show Line Authors"
+            let inspect = menu.items.first { $0.representedObject as? String == "inspectLine" }
+            inspect?.isHidden = current?.showLineAuthors != true || current?.active?.isSource != true
+            return
+        }
         menu.removeAllItems()
         for path in recents {
             let item = NSMenuItem(

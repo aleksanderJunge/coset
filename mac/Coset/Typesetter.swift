@@ -374,13 +374,18 @@ final class Typesetter {
 struct BuildTiming {
     private var first: TimeInterval?
     private var local = false
-    mutating func delay(remote: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
+    mutating func delay(
+        remote: Bool, removingPassage: Bool = false, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> TimeInterval? {
         if remote && local { return nil }  // Keep the earlier local timer.
         if !remote { local = true }
         let start = first ?? now
         first = start
-        let idle: TimeInterval = local ? 0.095 : 0.62
-        let maximum: TimeInterval = local ? 0.42 : 2
+        // A separate delete and paste has no Vim change boundary. Give a
+        // large deletion a short grace period. A paste immediately restores
+        // the normal typing delay, including during a stream of edits.
+        let idle: TimeInterval = local && !removingPassage ? 0.095 : 0.62
+        let maximum: TimeInterval = local ? (removingPassage ? 0.9 : 0.42) : 2
         return min(idle, max(0, maximum - (now - start)))
     }
 }

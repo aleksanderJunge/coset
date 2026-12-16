@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Online SQLite snapshots and offline restore staging. Never installs a DB."""
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+GPG = ["gpg", "--no-options", "--batch", "--no-auto-key-retrieve"]
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def checksum(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect(db):
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA foreign_keys=ON")
+    require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "Integrity check failed")
+    require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Inconsistent directory")
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    require({"rooms", "frames", "accounts", "projects", "members", "activations"} <= tables,
+            "Expected a Coset relay backup with accounts")
+    require(not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'").fetchone(),
+            "Unexpected triggers in relay database")
+    require(not db.execute("""
+        SELECT 1 FROM projects p WHERE
+        NOT EXISTS (SELECT 1 FROM members m WHERE m.room=p.room
+                    AND m.username=p.owner AND m.access_hash IS NOT NULL)
+        OR NOT EXISTS (SELECT 1 FROM frames f WHERE f.room=p.room) LIMIT 1
+        """).fetchone(), "A project has no active owner or initial record")
+    require(not db.execute("""
+        SELECT 1 FROM frames f JOIN projects p ON p.room=f.room WHERE
+        length(f.data)<73 OR substr(f.data,1,1) NOT IN (X'01',X'02')
+        OR substr(f.data,2,32)<>f.tag LIMIT 1
+        """).fetchone(), "Unexpected project record")
+    return {table: db.execute("SELECT count(*) FROM " + table).fetchone()[0]
+            for table in ["projects", "frames", "accounts", "members", "activations"]}
+
+
+def publish(path, output):
+    # Stage on the destination volume. Do not follow links or replace any file.
+    os.chmod(path, 0o600)
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+    os.link(path, output)
+    directory = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def save(args):
+    store = args.store.resolve(strict=True)
+    require(store.is_file(), "Expected an existing relay database")
+    # Keep plaintext beside the protected database, even if --output is a mount.
+    with tempfile.TemporaryDirectory(dir=store.parent) as local, \
+            tempfile.TemporaryDirectory(dir=args.output.parent) as staging:
+        snapshot = Path(local) / "snapshot.sqlite"
+        encrypted = Path(staging) / "snapshot.gpg"
+        with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as source, \
+                closing(sqlite3.connect(snapshot)) as target:
+            source.backup(target, pages=256)
+            target.execute("PRAGMA journal_mode=DELETE")
+            counts = inspect(target)
+        # No private key, passphrase or default user keyring is used on the host.
+        subprocess.run(GPG + ["--homedir", local, "--no-autostart", "--recipient-file",
+                              str(args.recipient.resolve(strict=True)), "--output", str(encrypted),
+                              "--encrypt", str(snapshot)], check=True)
+        require(encrypted.stat().st_size > 0, "Empty archive")
+        counts["sha256"] = checksum(encrypted)
+        publish(encrypted, args.output)
+        print(json.dumps(counts))
+
+
+def approved_members(db):
+    result = {}
+    for room, user in db.execute("""
+        SELECT room,username FROM members WHERE access_hash IS NOT NULL ORDER BY room,username
+    """):
+        result.setdefault(room, []).append(user)
+    return result
+
+
+def reconcile(db, args):
+    accepted = approved_members(db)
+    owners = dict(db.execute("SELECT room,owner FROM projects"))
+    if args.owners_only:
+        allowed = {room: [user] for room, user in owners.items()}
+    else:
+        allowed = json.loads(args.approved.read_text(encoding="utf-8"))
+    require(isinstance(allowed, dict) and set(allowed) == set(owners),
+            "Review the access list for every project")
+    for room, users in allowed.items():
+        require(isinstance(users, list) and all(isinstance(u, str) for u in users)
+                and owners[room] in users and set(users) <= set(accepted[room]),
+                "Only accepted members may be retained and each owner must be included")
+    with db:
+        # Never revive one-use codes or outstanding invitations from a snapshot.
+        db.execute("DELETE FROM activations")
+        db.execute("DELETE FROM members WHERE access_hash IS NULL")
+        for room, users in accepted.items():
+            db.executemany("DELETE FROM members WHERE room=? AND username=?",
+                           [(room, u) for u in users if u not in allowed[room]])
+        # Previously acknowledged positions can be reused after a rollback.
+        # A distinct epoch forces readers to replay and offer surviving changes.
+        rooms = db.execute("SELECT room FROM rooms").fetchall()
+        db.executemany("UPDATE rooms SET epoch=? WHERE room=?",
+                       [(secrets.token_hex(16), room) for (room,) in rooms])
+    db.execute("VACUUM")
+    require({k: sorted(v) for k, v in allowed.items()} == approved_members(db),
+            "Access reconciliation failed")
+
+
+def read_archive(args):
+    require(checksum(args.archive) == args.sha256.lower(), "Archive checksum mismatch")
+    parent = args.output.parent if args.command == "prepare" else None
+    with tempfile.TemporaryDirectory(dir=parent) as work:
+        candidate = Path(work) / "restore.sqlite"
+        subprocess.run(GPG + ["--output", str(candidate), "--decrypt",
+                              str(args.archive.resolve(strict=True))], check=True)
+        with closing(sqlite3.connect(candidate)) as db:
+            counts = inspect(db)
+            if args.command == "verify":
+                print(json.dumps(approved_members(db) if args.list_members else counts))
+                return
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA secure_delete=ON")
+            reconcile(db, args)
+            after = inspect(db)
+            for name in ("accounts", "projects", "frames"):
+                require(counts[name] == after[name], "Snapshot contents changed unexpectedly")
+        for suffix in ("-wal", "-shm", "-journal"):
+            require(not os.path.lexists(str(args.output) + suffix), "SQLite sidecar at destination")
+        publish(candidate, args.output)
+        print(json.dumps(after))
+
+
+def main():
+    os.umask(0o077)
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest="command", required=True)
+    snapshot = commands.add_parser("save", help="Snapshot the live relay and encrypt with a public key")
+    snapshot.add_argument("--store", type=Path, required=True)
+    snapshot.add_argument("--recipient", type=Path, required=True, help="Exported GnuPG public key")
+    snapshot.add_argument("--output", type=Path, required=True)
+    verify = commands.add_parser("verify", help="Validate a trusted archive off-host")
+    verify.add_argument("--list-members", action="store_true", help="Print private accepted memberships as JSON")
+    prepare = commands.add_parser("prepare", help="Stage an offline candidate with new project generations")
+    prepare.add_argument("--output", type=Path, required=True)
+    access = prepare.add_mutually_exclusive_group(required=True)
+    access.add_argument("--approved", type=Path, help="Reviewed JSON membership list, including owners")
+    access.add_argument("--owners-only", action="store_true", help="Remove all guest access")
+    for parser in (verify, prepare):
+        parser.add_argument("--archive", type=Path, required=True)
+        parser.add_argument("--sha256", required=True, help="Digest from a separately trusted record")
+    args = cli.parse_args()
+    if hasattr(args, "output"):
+        require(not os.path.lexists(args.output), "Choose a new output file")
+    if args.command == "save":
+        save(args)
+    else:
+        read_archive(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, sqlite3.Error, OSError, subprocess.CalledProcessError) as error:
+        print(f"Coset backup failed — {error}", file=sys.stderr)
+        sys.exit(1)

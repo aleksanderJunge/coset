@@ -182,8 +182,12 @@ struct SyncOptions: View {
     var body: some View {
         Rule()
         HStack(spacing: 8) {
-            Image(systemName: p.online ? "checkmark.icloud" : "icloud.slash")
-                .foregroundStyle(p.online ? Paint.accent : Paint.faint)
+            Image(
+                systemName: !p.reviews.isEmpty
+                    ? "exclamationmark.triangle"
+                    : (p.synced ? "checkmark.icloud" : p.online ? "arrow.triangle.2.circlepath" : "icloud.slash")
+            )
+            .foregroundStyle(!p.reviews.isEmpty ? Paint.orange : p.online ? Paint.accent : Paint.faint)
             Text(p.saveLabel).fontWeight(.medium)
             Spacer()
             Button(p.paused ? "Resume" : "Pause") { p.sharing(["op": p.paused ? "resume" : "pause"]) }
@@ -191,7 +195,24 @@ struct SyncOptions: View {
         }
         if !p.syncError.isEmpty {
             SyncIssue(p: p)
-        } else if !p.online && !p.paused, let detail = p.sync.array("links").first?.str("note"), !detail.isEmpty {
+        } else if let held = p.reviews.first {
+            Text("An external save of \(held.path) is private. Compare it in File History.")
+                .font(.callout).foregroundStyle(Paint.orange).fixedSize(horizontal: false, vertical: true)
+        } else if p.pendingUploads > 0 {
+            Text(
+                p.pendingUploads == 1
+                    ? "One change is saved on this Mac and waiting for server confirmation."
+                    : "\(p.uploadCount) changes are saved on this Mac and waiting for server confirmation."
+            )
+            .font(.callout).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
+        } else if let ms = p.sync["lastUpload"] as? Int {
+            let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+            Text("Last upload confirmed \(date.formatted(date:.abbreviated,time:.standard))")
+                .font(.callout).foregroundStyle(Paint.faint)
+        }
+        if p.syncError.isEmpty && !p.online && !p.paused, let detail = p.sync.array("links").first?.str("note"),
+            !detail.isEmpty
+        {
             Text(detail).font(.callout).foregroundStyle(Paint.faint).lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
         }

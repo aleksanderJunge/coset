@@ -18,13 +18,15 @@ extension NSColor {
     static let coset = pair(0x10736e, 0x71d5c7)
 }
 extension Peer {
-    var nsColor: NSColor {
-        let shades: [NSColor] = [
-            .pair(0xaf4880, 0xec99c0), .pair(0x2466c7, 0x81b3ff), .pair(0xbe591d, 0xffac78),
-            .pair(0x8650c6, 0xc0a1ff), .pair(0x227e5d, 0x61d7a3), .pair(0xb24b46, 0xff9a95),
-        ]
-        return shades[colorIndex % shades.count]
+    private static let shades: [NSColor] = [
+        .pair(0x8150bc, 0xc0a1ff), .pair(0x2466c7, 0x81b3ff), .pair(0xb9561c, 0xffac78),
+        .pair(0xaf4880, 0xec99c0), .pair(0xb24b46, 0xff9a95), .pair(0x187852, 0x61d7a3),
+    ]
+    static func ink(for key: String) -> NSColor {
+        let hash = key.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
+        return shades[Int(hash) % shades.count]
     }
+    var nsColor: NSColor { Self.ink(for: name) }
 }
 
 /// A plain AppKit text view with TextKit decorations. Syntax and coauthor
@@ -43,6 +45,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     private var numbered = true
     private var wrapping = true
     private(set) var starts = [0]
+    private(set) weak var authorRuler: LineAuthorRuler?
     private var relativeNumbers = false
     private var tabWidth = 4
     private(set) lazy var vim = VimSession(self)
@@ -144,6 +147,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         v.configure()
         v.display(
             id: project.activeID, text: project.activeText, selection: project.savedPosition(project.activeID))
+        v.configureLineAuthors(in: scroll)
         project.redrawPeers()
         DispatchQueue.main.async { [weak v, weak project] in
             guard let v, let project else { return }
@@ -154,6 +158,32 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             v.restore(project.scrollPositions[v.fileID] ?? .zero)
         }
         return scroll
+    }
+
+    func configureLineAuthors(in scroll: NSScrollView) {
+        guard let project else { return }
+        let visible = project.showLineAuthors && project.active?.isSource == true
+        if visible && authorRuler == nil {
+            let ruler = LineAuthorRuler(scroll: scroll, source: self)
+            scroll.verticalRulerView = ruler
+            scroll.hasHorizontalRuler = false
+            scroll.hasVerticalRuler = true
+            authorRuler = ruler
+        }
+        guard let authorRuler else { return }
+        if visible != scroll.rulersVisible {
+            // Text rewraps when a ruler takes space. Keep the same paragraph
+            // under the user's eyes, including far down a long paper.
+            let first = visibleLines().lowerBound
+            let origin = visibleRect.origin
+            let prior = position(starts[first])?.minY
+            scroll.rulersVisible = visible
+            scroll.tile()
+            if let prior, let now = position(starts[first])?.minY {
+                restore(CGPoint(x: origin.x, y: origin.y + now - prior))
+            }
+        }
+        authorRuler.synchronize(visible: visible)
     }
     @objc private func vimSettingsChanged() {
         vimScroll.stop(finish: true)
@@ -225,18 +255,20 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         announcedEdit = nil
         let sel = selection ?? NSRange(location: 0, length: 0)
         let ns = text as NSString
+        var replaced: NSRange?
         if switched {
             textStorage?.setAttributedString(NSAttributedString(string: text, attributes: standard))
         } else {
             let (r, s) = Self.diff(string as NSString, ns)
+            replaced = r
             textStorage?.replaceCharacters(in: r, with: NSAttributedString(string: s, attributes: standard))
         }
         modelText = text
         typingAttributes = standard
-        isEditable = !id.isEmpty && project?.file(id)?.isSource == true
+        isEditable = !id.isEmpty && project?.canEdit == true
         let n = min(sel.location, ns.length)
         setSelectedRange(NSRange(location: n, length: min(sel.length, ns.length - n)))
-        indexLines()
+        indexLines(replacing: replaced)
         highlight()
         layoutManager?.ensureLayout(for: textContainer!)
         let target = switched ? (project?.scrollPositions[id] ?? .zero) : origin
@@ -296,7 +328,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         guard project.activeText.utf8.elementsEqual(text.utf8) else { return }
         rememberUndo(start: r.location, inserted: s, removed: removed, displaced: displaced)
         typingAttributes = standard
-        indexLines()
+        indexLines(replacing: r)
         if new.length > 80000 {
             decorationTimer?.cancel()
             let t = DispatchWorkItem { [weak self] in self?.highlight() }
@@ -402,7 +434,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             project.notify("The selected text changed or the edit exceeds the source size limit.")
             return false
         }
-        if plan.changes.isEmpty { return true }
+        guard let first = plan.changes.first, let last = plan.changes.last else { return true }
         guard restoring.isEmpty || restoring.count == plan.changes.count else { return false }
         let id = fileID
         guard
@@ -476,7 +508,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         storage.endEditing()
         modelText = plan.result
         typingAttributes = standard
-        indexLines()
+        indexLines(replacing: NSUnionRange(first.range, last.range))
         decorationTimer?.cancel()
         highlight()
         didChangeText()
@@ -631,11 +663,31 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             align == "t" ? 0 : (align == "b" ? visibleRect.height - r.height : (visibleRect.height - r.height) / 2)
         restore(CGPoint(x: visibleRect.minX, y: r.minY - inset))
     }
-    private func indexLines() {
+    func row(containing offset: Int) -> Int {
+        var lo = 0
+        var hi = starts.count
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if starts[mid] <= offset { lo = mid } else { hi = mid }
+        }
+        return lo
+    }
+    func visibleLines() -> Range<Int> {
+        guard let lm = layoutManager, let container = textContainer else { return 0..<0 }
+        let region = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+        let glyphs = lm.glyphRange(forBoundingRect: region, in: container)
+        let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        return row(containing: chars.location)..<(row(containing: NSMaxRange(chars)) + 1)
+    }
+    private func indexLines(replacing range: NSRange?) {
         hovered = nil
         pairCache = nil
+        let changed =
+            authorRuler?.enabled == true
+            ? range.map { row(containing: $0.location)...row(containing: NSMaxRange($0)) } : nil
         starts = [0]
         for (i, c) in modelText.utf16.enumerated() where c == 10 { starts.append(i + 1) }
+        authorRuler?.textChanged(rows: changed)
         needsDisplay = true
     }
     private func highlight() {
@@ -723,21 +775,11 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         drawMarkers(in: rect)
     }
     private func drawMarkers(in dirtyRect: NSRect) {
-        guard let project, let lm = layoutManager, let container = textContainer else { return }
+        guard let project else { return }
         if numbered || relativeNumbers {
             let issues = project.result?.problems.filter { $0.path == project.active?.path }.map(\.line) ?? []
-            let region = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
-            let glyphs = lm.glyphRange(forBoundingRect: region, in: container)
-            let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-            var lo = 0
-            var hi = starts.count
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if starts[mid] < chars.location { lo = mid + 1 } else { hi = mid }
-            }
             let font = NSFont.monospacedDigitSystemFont(ofSize: max(10, cachedSize - 2.6), weight: .regular)
-            for i in max(0, lo - 1)..<starts.count {
-                if starts[i] > NSMaxRange(chars) + 1 { break }
+            for i in visibleLines() {
                 guard let r = position(starts[i]), r.maxY > dirtyRect.minY, r.minY < dirtyRect.maxY else {
                     continue
                 }
@@ -765,9 +807,17 @@ final class SourceView: NSTextView, NSTextViewDelegate {
                 .font: NSFont.systemFont(ofSize: 10, weight: .semibold), .foregroundColor: NSColor.white,
             ]
             let size = label.size(withAttributes: attrs)
-            let box = CGRect(
+            var box = CGRect(
                 x: max(0, min(bounds.maxX - size.width - 13, r.minX)),
                 y: (r.minY < visibleRect.minY + 15 ? r.minY + 2 : r.minY - 15), width: size.width + 10, height: 16)
+            // At a line ending, leave the preceding line of TeX readable.
+            if let storage = textStorage, r.maxX + box.width + 10 < visibleRect.maxX,
+                NSMaxRange(range) == storage.length
+                    || (NSMaxRange(range) < storage.length
+                        && storage.mutableString.character(at: NSMaxRange(range)) == 10)
+            {
+                box.origin = CGPoint(x: r.maxX + 5, y: r.midY - 8)
+            }
             NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
             label.draw(at: CGPoint(x: box.minX + 5, y: box.minY + 1), withAttributes: attrs)
         }
@@ -784,5 +834,6 @@ struct SourceEditor: NSViewRepresentable {
             v.display(
                 id: project.activeID, text: project.activeText, selection: project.savedPosition(project.activeID))
         }
+        v.configureLineAuthors(in: scroll)
     }
 }

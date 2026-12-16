@@ -189,7 +189,10 @@ extension QA {
         alice.sharing(["op": "background", "enabled": false])
         try await wait("disable background") { !alice.sync.flag("background") }
         output("PASS  Background menu launched with the correct folder and controls")
-        let guest = CosetApp.shared.home.appendingPathComponent("Guest")
+        let guest =
+            (ProcessInfo.processInfo.environment["COSET_QA_GUEST"].map { URL(fileURLWithPath: $0) }
+            ?? CosetApp.shared.home)
+            .appendingPathComponent("Guest")
         try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
         guard let bob = CosetApp.shared.open(guest, remote: alice.remote, access: access) else {
             throw CosetError("Guest window did not open")
@@ -301,9 +304,13 @@ extension QA {
         }
         try require(stack.readySwaps > 0 && stack.fallbackSwaps == 0, "Live PDF swaps bypassed rendering")
         output("PASS  \(stack.readySwaps) real PDF replacements after visible tiles finished rendering")
+        try await checkHistory(alice, bob, writer, guestEditor)
+        alice.select(scratch)
+        bob.select(scratch)
         try await checkVim(alice, bob, writer, guestEditor)
         try alice.remove(scratch)
         try await wait("delete note") { bob.file(scratch) == nil }
+        try await checkLiveBranches(alice, bob, writer, guestEditor)
         alice.select(alice.masterID)
         writer.replace(NSRange(location: 0, length: 0), with: "% saved before quitting\n")
         await withCheckedContinuation { continuation in
@@ -379,6 +386,7 @@ extension QA {
         try require(settings.issues.isEmpty && writer.vim.options.relativeNumber, "Local vimrc not applied")
         try require(
             writer.window?.makeFirstResponder(writer) == true, "The test editor cannot receive keyboard input")
+        try await checkReplacementPDF(alice, bob, writer, guest, press)
         press("wviw")
         try check(sel(), "beta", "visual inner word")
         try await wait("Vim highlighted word") { guest.remoteSelections.first?.1 == writer.selectedRange() }
@@ -494,6 +502,87 @@ extension QA {
 }
 
 extension QA {
+    @MainActor static func checkReplacementPDF(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView, _ press: (String) -> Void
+    ) async throws {
+        let previous = alice.activeID
+        let previousGuest = bob.activeID
+        alice.select(alice.masterID)
+        bob.select(bob.masterID)
+        let base = writer.string
+        let old = "Yellow dots represent the cosets of a subgroup. We count each coset exactly once."
+        let new = "Violet dots represent the cosets. Each dot stands for a whole set of group elements."
+        let marker = (base as NSString).range(of: "\\chapter{\\topic}")
+        try require(marker.location != NSNotFound, "Missing chapter")
+        let at = NSMaxRange(marker)
+        let original = (base as NSString)
+            .replacingCharacters(
+                in: NSRange(location: at, length: 0), with: "\n\n" + old + "\n\n")
+        writer.replace(NSRange(location: at, length: 0), with: "\n\n" + old + "\n\n")
+        func shows(_ p: Project, _ word: String) -> Bool {
+            p.preview?.document?.page(at: 0)?.string?.contains(word) == true
+        }
+        try await wait("two PDFs before a Vim paragraph change", timeout: 15) {
+            guest.string == original && shows(alice, "Yellow") && shows(bob, "Yellow")
+        }
+        var empty = Set<String>()
+        func inspect(_ data: Data?, _ writer: String) {
+            guard let data, let text = PDFDocument(data: data)?.page(at: 0)?.string else { return }
+            if !text.contains("Yellow") && !text.contains("Violet") { empty.insert(writer) }
+        }
+        let viewA = alice.$lastPDF.sink { inspect($0, "local") }
+        let viewB = bob.$lastPDF.sink { inspect($0, "coauthor") }
+        writer.setSelectedRange(NSRange(location: at + 2, length: 0))
+        press("Vc")
+        try require(writer.vim.mode == .insert && !writer.string.contains(old), "Vim did not change a line")
+        try await wait("coauthor receives the change immediately") { guest.string == writer.string }
+        // Wait longer than both preview debounce intervals, then paste and :w.
+        try await Task.sleep(nanoseconds: 1_450_000_000)
+        output(
+            "INFO  Vim Vc before paste, visible paragraph on writer \(shows(alice,"Yellow")), peer \(shows(bob,"Yellow"))"
+        )
+        let paste = NSPasteboard.withUniqueName()
+        defer { paste.releaseGlobally() }
+        paste.setString(new, forType: .string)
+        try require(writer.readSelection(from: paste, type: .string), "Could not paste the replacement")
+        press("<Esc>:w<CR>")
+        let final = original.replacingOccurrences(of: old, with: new)
+        try await wait("two PDFs after replacing a paragraph", timeout: 15) {
+            writer.string == final && guest.string == final && shows(alice, "Violet") && shows(bob, "Violet")
+        }
+        try require(empty.isEmpty, "PDF briefly lost the paragraph on \(empty.sorted().joined(separator:", "))")
+        press("u")
+        try await wait("Vim replacement undo") {
+            writer.string == original && guest.string == original && shows(alice, "Yellow") && shows(bob, "Yellow")
+        }
+        // A whole-file save from an outside tool should also update in one step.
+        let url = alice.root.appendingPathComponent("main.tex")
+        try await wait("disk settled before external paragraph save") {
+            (try? String(contentsOf: url, encoding: .utf8)) == original && alice.synced
+        }
+        try final.write(to: url, atomically: true, encoding: .utf8)
+        try await wait("outside replacement in both PDFs") {
+            writer.string == final && guest.string == final && shows(alice, "Violet") && shows(bob, "Violet")
+        }
+        viewA.cancel()
+        viewB.cancel()
+        try require(empty.isEmpty, "Paragraph missing during undo or external save")
+        writer.setSelectedRange(NSRange(location: at + 2, length: 0))
+        press("Vc<Esc>")
+        try await wait("change ending with Escape and no paste") {
+            !writer.string.contains(new) && writer.string == guest.string
+                && shows(alice, "Cosets") && shows(bob, "Cosets") && !shows(alice, "Violet")
+                && !shows(bob, "Violet")
+        }
+        press("u")
+        try await wait("undo intentional deletion") { writer.string == final && guest.string == final }
+        writer.replace(NSRange(location: at, length: new.utf16.count + 4), with: "")
+        try await wait("restore original test paper") { writer.string == base && guest.string == base }
+        alice.select(previous)
+        bob.select(previousGuest)
+        output("PASS  Vim change, delayed paste, :w, undo, external replacement and actual deletion in both PDFs")
+    }
+
     @MainActor static func checkPaperStack() async throws {
         var timing = BuildTiming()
         try require(timing.delay(remote: true, now: 0) == 0.62, "Remote build started too quickly")
@@ -502,6 +591,10 @@ extension QA {
         try require(timing.delay(remote: true, now: 1.95) == nil, "Incoming edit canceled local timer")
         timing = BuildTiming()
         try require(timing.delay(remote: false, now: 1) == 0.095, "Local preview latency changed")
+        timing = BuildTiming()
+        try require(
+            timing.delay(remote: false, removingPassage: true, now: 1) == 0.62, "No grace for delete and paste")
+        try require(timing.delay(remote: false, now: 1.2) == 0.095, "Paste did not release the deferred deletion")
         var coverage = PaperTiles()
         let id = ObjectIdentifier(NSApp!)
         let region = CGRect(x: 0, y: 0, width: 400, height: 400)
@@ -619,6 +712,22 @@ extension QA {
         try await wait("other writer edits a later section") { peer.synced && writer.string == base + later }
         let expected =
             outside.replacingOccurrences(of: "\\begin{document}", with: early + "\\begin{document}") + later
+        // Leave an earlier folder service running so the app has to retire it
+        // gracefully before it can replay the Swift outbox. The fixture uses
+        // only the loopback relay and its own temporary application support.
+        var previousPID: Int?
+        if let legacy = ProcessInfo.processInfo.environment["COSET_TEST_OLD_HELPER"] {
+            let proc = Process()
+            let outputPipe = Pipe()
+            proc.executableURL = URL(fileURLWithPath: legacy)
+            proc.arguments = ["status", closed.root.path]
+            proc.standardOutput = outputPipe
+            try proc.run()
+            try await wait("0.4 agent is ready") { !proc.isRunning }
+            let previous = try parseJSON(outputPipe.fileHandleForReading.readDataToEndOfFile())
+            try require(proc.terminationStatus == 0 && previous.int("diskVersion") == 2, "Expected 0.4 service")
+            previousPID = previous.int("pid")
+        }
         for pass in 1...2 {
             let reopened = Project(root: closed.root, remote: closed.remote)
             reopened.live = false
@@ -632,6 +741,11 @@ extension QA {
                     && (try? String(contentsOf: peerPaper, encoding: .utf8)) == expected
             }
             try require(reopened.issue.isEmpty && reopened.syncError.isEmpty, "Unexpected issue during recovery")
+            try require(reopened.status.int("diskVersion") == 7, "The new agent did not take over")
+            if pass == 1, let previousPID {
+                try require(reopened.status.int("pid") != previousPID, "Still using the old folder service")
+                output("PASS  New Mac editor replaced an active 0.4 agent and replayed its queued edits")
+            }
             await withCheckedContinuation { c in reopened.close { c.resume() } }
             if pass == 1 {
                 try await stopHelper()
@@ -755,6 +869,7 @@ extension QA {
         try await checkVimSurround(alice, bob, writer, guest, press, content)
 
         let lines = (1...240).map { "Line \($0) — a displayed line." }.joined(separator: "\n")
+        writer.window?.orderFront(nil)
         content(lines)
         writer.restore(.zero)
         try await Task.sleep(nanoseconds: 150_000_000)
@@ -771,7 +886,17 @@ extension QA {
             try require(
                 (writer.vimScroll.destination ?? 0) > goal!, "Scrolling did not track an insertion above it")
             writer.vimScroll.retarget(to: writer.starts[half])
-            try await Task.sleep(nanoseconds: 60_000_000)
+            // Hidden windows do not get display callbacks. Exercise the same
+            // renderer at a known fraction, then test the real settling timer.
+            if writer.window?.occlusionState.contains(.visible) == true {
+                for _ in 0..<18 {
+                    if writer.visibleRect.minY > 0 || writer.vimScroll.destination == nil { break }
+                    try await Task.sleep(nanoseconds: 8_000_000)
+                }
+            } else {
+                writer.vimScroll.sampleOccludedFrame()
+                output("INFO  Occluded window. Exercised the Ctrl-D renderer with a deterministic frame.")
+            }
             try require(
                 writer.visibleRect.minY > 0 && writer.visibleRect.minY < goal!,
                 "No intermediate display frame during Ctrl-D")
@@ -925,5 +1050,862 @@ extension QA {
             "Undo mistook a neighboring matching delimiter for a deleted one")
 
         output("PASS  Undo, redo and surround prompts preserve concurrent edits and detect changed delimiters")
+    }
+}
+
+extension QA {
+    @MainActor static func checkHistory(_ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView)
+        async throws
+    {
+        guard let window = alice.window else { throw CosetError("Expected File History host") }
+        let name = "sections/quotients.tex"
+        let initial = """
+            \\section{Quotient groups}
+            Let $G$ be a group and let $H$ be a normal subgroup.
+
+            \\begin{lemma}
+            The map $g \\mapsto gH$ is a surjective homomorphism.
+            \\end{lemma}
+
+            """ + "\n"
+        let proof = """
+            \\begin{proof}
+            For $a,b\\in G$, the product in $G/H$ satisfies
+            $(aH)(bH)=(ab)H$. Thus the map is a homomorphism.
+            Every coset has a representative in $G$, so it is onto.
+            \\end{proof}
+            """ + "\n"
+        let outside = initial.replacingOccurrences(of: "a group", with: "a finite group")
+        let path = alice.root.appendingPathComponent(name)
+        try alice.makeFile(name, text: initial)
+        let id = alice.activeID
+        try await wait("new file before old-buffer test") {
+            bob.sources[id] == initial && (try? String(contentsOf: path, encoding: .utf8)) == initial
+        }
+        bob.select(id)
+        guest.replace(NSRange(location: initial.utf16.count, length: 0), with: proof)
+        try await wait("proof projected before outside save") {
+            (try? String(contentsOf: path, encoding: .utf8)) == initial + proof && writer.string == initial + proof
+        }
+        try outside.write(to: path, atomically: true, encoding: .utf8)
+        try await wait("held external save") {
+            alice.reviews.count == 1 && (try? String(contentsOf: path, encoding: .utf8)) == initial + proof
+        }
+        try require(!alice.synced && alice.saveLabel == "Review external save", "Missing review status")
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        if let view = window.contentView {
+            var area = view.bounds
+            area.size.height = 140
+            if !view.isFlipped { area.origin.y = view.bounds.maxY - area.height }
+            capture(view, in: area, "ReviewNotice")
+        }
+        alice.showHistory(id)
+        guard let browser = alice.historyBrowser else { throw CosetError("Missing File History browser") }
+        try await wait("review diff") {
+            window.attachedSheet != nil && browser.comparison?.diff.changes.count == 2
+        }
+        let changes = browser.comparison!.diff.changes
+        try require(changes[0].edit.text == "finite " && changes[1].inserted.isEmpty, "Unexpected history hunks")
+        browser.chosen.insert(changes[0].id)
+        try require(browser.canApply, "Unexpected stale comparison")
+        try await Task.sleep(nanoseconds: 400_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "ReviewSave") }
+        browser.display = .result
+        func hasResult(_ view: NSView) -> Bool {
+            if let text = view as? NSTextView, !text.isEditable, text.string == outside + proof { return true }
+            return view.subviews.contains(where: hasResult)
+        }
+        try await wait("read-only preview of the selected changes") {
+            guard let view = window.attachedSheet?.contentView else { return false }
+            return hasResult(view)
+        }
+        try require(
+            writer.string == initial + proof && guest.string == initial + proof,
+            "Preview committed a change")
+        if let sheet = window.attachedSheet { capture(sheet, "ReviewResult") }
+        let later = "% Revision by the second writer.\n"
+        guest.replace(NSRange(location: 0, length: 0), with: later)
+        try await wait("concurrent edit invalidates review") {
+            browser.changed && writer.string == later + initial + proof
+        }
+        try require(!browser.canApply && browser.proposal == nil, "Stale comparison can still be applied")
+        browser.apply()
+        try require(!browser.problem.isEmpty && alice.reviews.count == 1, "Review unexpectedly committed")
+        browser.compareAgain()
+        try await wait("refreshed review") { browser.comparison != nil && !browser.changed }
+        try require(browser.chosen.isEmpty, "Selection carried into a different comparison")
+        guard let intro = browser.comparison?.diff.changes.first(where: { $0.edit.text == "finite " }) else {
+            throw CosetError("The introduction was not independently recoverable")
+        }
+        browser.chosen.insert(intro.id)
+        let expected = later + outside + proof
+        try require(browser.proposal?.result == expected, "Result didn't include the latest coauthor edit")
+        browser.apply()
+        try await wait("selective restore") {
+            alice.reviews.isEmpty && writer.string == expected && guest.string == expected && alice.synced
+                && window.attachedSheet == nil
+        }
+        // Simulate a deletion that already reached both Macs. A single
+        // earlier revision should recover the proof as a new shared edit.
+        let missingProof = later + outside
+        writer.replace(NSRange(location: missingProof.utf16.count, length: proof.utf16.count), with: "")
+        try await wait("accidental deletion synced") { guest.string == missingProof && alice.synced }
+        alice.showHistory(id)
+        guard let timeline = alice.historyBrowser else { throw CosetError("Missing history view") }
+        try await wait("newest change in context") {
+            window.attachedSheet != nil && timeline.comparison?.selected == missingProof
+                && timeline.comparison?.baseline == expected && !timeline.changed
+        }
+        guard let pair = timeline.comparison, let prior = pair.previous else {
+            throw CosetError("Expected the preceding revision.")
+        }
+        try require(
+            pair.readOnly && pair.diff.changes.count == 1 && pair.diff.changes[0].removed == proof,
+            "The default comparison should isolate the accidental deletion.")
+        let seq = alice.status.int("seq")
+        timeline.chosen = [0]
+        timeline.apply()
+        try require(
+            !timeline.canApply && timeline.proposal == nil && !timeline.applying,
+            "A read-only comparison allowed a restore")
+        timeline.select(prior)
+        try await wait("neighboring revision in history") {
+            timeline.comparison?.selected == expected && timeline.comparison?.readOnly == true && !timeline.loading
+        }
+        timeline.compare(with: .current)
+        try await wait("selected version against current file") {
+            timeline.comparison?.selected == expected && timeline.comparison?.baseline == missingProof
+                && !timeline.changed && timeline.comparison?.readOnly == false
+        }
+        timeline.savePrivateCopy()
+        try await wait("private export") { timeline.saved != nil }
+        guard let copy = timeline.saved, let state = alice.state else { throw CosetError("No private copy") }
+        let contents = try String(contentsOf: copy, encoding: .utf8)
+        let attrs = try FileManager.default.attributesOfItem(atPath: copy.path)
+        try require(
+            contents == expected
+                && copy.deletingLastPathComponent().path == state.appendingPathComponent("Recovered").path
+                && (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600, "Insecure or incorrect copy")
+        try require(
+            alice.status.int("seq") == seq && guest.string == missingProof,
+            "Saving a private copy changed the project")
+        try require(
+            timeline.comparison?.diff.changes.count == 1
+                && timeline.comparison?.diff.changes.first?.edit.text == proof, "Expected only the missing proof")
+        timeline.chosen = [0]
+        try await Task.sleep(nanoseconds: 300_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "FileHistory") }
+        timeline.apply()
+        try await wait("restore from ordinary history") {
+            window.attachedSheet == nil && writer.string == expected && guest.string == expected && bob.synced
+        }
+        // Moving a private copy in Finder must not strand the notice, silently
+        // read a replacement file, or change either writer's document.
+        try initial.write(to: path, atomically: true, encoding: .utf8)
+        try await wait("second held save") {
+            alice.reviews.count == 1 && (try? String(contentsOf: path, encoding: .utf8)) == expected
+        }
+        let recovery = try FileHistory.recoveryFolder(state)
+        let draft = recovery.appendingPathComponent("\(Data(initial.utf8).cosetHash.prefix(12))-quotients.tex")
+        let moved = recovery.appendingPathComponent("moved.tex")
+        try FileManager.default.moveItem(at: draft, to: moved)
+        try "Not the real draft.".write(to: draft, atomically: true, encoding: .utf8)
+        alice.showHistory(id)
+        guard let missing = alice.historyBrowser else { throw CosetError("Missing recovery panel") }
+        try await wait("edited private copy rejected") {
+            missing.unreadableSave != nil && window.attachedSheet != nil
+        }
+        try require(!missing.canApply && missing.comparison == nil, "Unverified draft is restorable")
+        missing.dismissUnreadableSave()
+        try await wait("unreadable draft notice cleared") { alice.reviews.isEmpty && window.attachedSheet == nil }
+        let preserved = try String(contentsOf: moved, encoding: .utf8)
+        try require(
+            writer.string == expected && guest.string == expected && preserved == initial,
+            "Dismissing a notice changed a document")
+
+        let isolated = state.appendingPathComponent("private-copy-test")
+        let directory = isolated.appendingPathComponent("Recovered")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        _ = try FileHistory.writeCopy("Personal copy.", path: "paper.tex", home: isolated)
+        let permissions = try FileManager.default.attributesOfItem(atPath: directory.path)
+        try require((permissions[.posixPermissions] as? NSNumber)?.intValue == 0o700, "Public recovery folder")
+        try FileManager.default.moveItem(at: directory, to: isolated.appendingPathComponent("old"))
+        try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: alice.root)
+        let leaked = try? FileHistory.writeCopy("Private", path: "private.tex", home: isolated)
+        try require(leaked == nil, "Followed a recovery symlink into the shared folder")
+        try await checkTimeline(alice, bob, writer, guest, path: path, original: expected)
+        try await checkFileSteps(alice, bob, writer, guest)
+        try alice.remove(id)
+        try await wait("end of history test") { bob.file(id) == nil }
+        output("PASS  History, held save, live comparison, private copy and selective restore in two Mac windows")
+        output("PASS  Changed recovery copy refused, notice dismissed locally and recovery directory checked")
+    }
+}
+
+extension QA {
+    @MainActor static func checkTimeline(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView, path: URL, original: String
+    ) async throws {
+        guard let window = alice.window else { throw CosetError("Expected project history host") }
+        let id = alice.activeID
+        let chapter = "sections/quotients.tex"
+        let name = "Seminar draft"
+        // A legitimate outside edit which both writers receive, followed
+        // by a new paragraph we must preserve when selectively undoing it.
+        let edited = original.replacingOccurrences(of: "a surjective homomorphism", with: "a homomorphism")
+        let later = "\nThe kernel of this map is precisely $H$.\n"
+        try edited.write(to: path, atomically: true, encoding: .utf8)
+        try await wait("new external save") {
+            writer.string == edited && guest.string == edited && alice.synced && bob.synced
+        }
+        guest.replace(NSRange(location: edited.utf16.count, length: 0), with: later)
+        try await wait("new paragraph after an outside save") {
+            writer.string == edited + later && guest.string == writer.string && alice.synced && bob.synced
+        }
+        window.makeKeyAndOrderFront(nil)
+        alice.showProjectHistory()
+        guard let history = alice.timeline else { throw CosetError("Project History missing") }
+        try await wait("shared timeline") {
+            window.attachedSheet != nil && !history.loading && !history.versions.isEmpty
+        }
+        guard let external = history.versions.first(where: { $0.kind == "external" && $0.paths.contains(chapter) }),
+            let old = external.previous
+        else {
+            throw CosetError("Missing version immediately before an external save. \(history.problem)")
+        }
+        history.select(external)
+        history.select(old)
+        try await wait("view before a save") {
+            history.comparison?.version == original && history.comparison?.reference == edited + later
+                && !history.loading
+        }
+        try require(history.canWrite && history.canChoose && history.canRestoreFile, "Restore unavailable")
+        history.name(name)
+        try await wait("shared name on writer") {
+            !history.loading && history.selected?.name == name && history.comparison?.version == original
+        }
+        guard let saved = history.selected else { throw CosetError("Missing named version") }
+        history.compare(with: external)
+        try await wait("past draft comparison") {
+            history.comparison?.reference == edited && history.comparison?.version == original && !history.loading
+        }
+        try require(
+            !history.canRestoreFile && !history.canChoose && history.comparison?.diff.changes.count == 1,
+            "Historical comparison was writable or compared the wrong versions")
+        history.export()
+        try await wait("saved project outside workspace") { history.saved != nil }
+        guard let folder = history.saved else { throw CosetError("No version folder") }
+        let copy = try String(contentsOf: folder.appendingPathComponent(chapter), encoding: .utf8)
+        try require(
+            copy == original
+                && FileManager.default.fileExists(atPath: folder.appendingPathComponent("main.tex").path)
+                && !folder.path.hasPrefix(alice.root.path + "/") && guest.string == edited + later,
+            "Folder copy should contain the exact earlier version in a separate folder")
+        guard let figure = history.files.first(where: { $0.file.path == "figures/cosets.pdf" }) else {
+            throw CosetError("Historical figure missing")
+        }
+        history.open(figure)
+        try await wait("embedded PDF preview") {
+            history.comparison?.image != nil && history.comparison?.referenceImage != nil && !history.loading
+        }
+        try require((history.comparison?.image?.width ?? 0) <= 1024, "Unbounded PDF preview")
+        try await Task.sleep(nanoseconds: 260_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "ProjectFigure") }
+        history.compare(with: nil)
+        try await wait("restore from a named draft") {
+            history.comparison?.diff.changes.count == 2 && !history.loading && !history.changed
+        }
+        history.chosen.insert(0)
+        let final = "It follows that $G/H$ is the image of $G$.\n"
+        guest.replace(NSRange(location: guest.string.utf16.count, length: 0), with: final)
+        try await wait("coauthor edit during project comparison") {
+            history.changed && writer.string == edited + later + final
+        }
+        try require(!history.canRestoreFile && history.proposal == nil, "Could restore a stale comparison")
+        history.restore(whole: true)
+        try require(!history.applying, "A stale full-file restore was submitted")
+        history.load()
+        try await wait("reloaded timeline") {
+            !history.loading && history.versions.contains { $0.id == saved.id && $0.name == name }
+        }
+        history.select(saved)
+        try await wait("latest project comparison") {
+            history.comparison?.reference == edited + later + final && !history.loading && !history.changed
+        }
+        guard let chosen = history.comparison?.diff.changes.first(where: { $0.edit.text == "surjective " }) else {
+            throw CosetError("Expected recoverable theorem statement")
+        }
+        try require(history.fileID == id && history.chosen.isEmpty, "Wrong file or stale check mark")
+        history.chosen.insert(chosen.id)
+        let wanted = original + later + final
+        try require(history.proposal?.result == wanted, "Preview lost a later contribution")
+        try await Task.sleep(nanoseconds: 350_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "ProjectHistory") }
+        history.display = .result
+        try await Task.sleep(nanoseconds: 300_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "ProjectResult") }
+        history.restore(whole: false)
+        try await wait("shared selective restore preserves later contributions") {
+            writer.string == wanted && guest.string == wanted && alice.synced && bob.synced
+                && window.attachedSheet == nil
+        }
+        bob.showProjectHistory()
+        guard let peer = bob.timeline else { throw CosetError("Peer history missing") }
+        peer.filter(named: true)
+        try await wait("shared name on other Mac") {
+            !peer.loading && peer.selected?.name == name && peer.comparison?.version == original
+                && peer.comparison?.reference == wanted && peer.other == nil
+        }
+        try require(
+            peer.selected?.heads == saved.heads && peer.versions.allSatisfy { $0.kind == "named" },
+            "Mismatched shared name")
+        bob.sheet = nil
+        try await wait("close peer project history") { bob.window?.attachedSheet == nil }
+        output("PASS  Project timeline, name on both Macs, older comparisons and private folder export")
+        output("PASS  Stale restore blocked, selective undo of external edit keeps both later contributions")
+        try await checkCheckout(alice, writer, guest, window)
+    }
+
+    @MainActor static func checkLiveBranches(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView
+    ) async throws {
+        guard let window = alice.window else { throw CosetError("No branch window") }
+        alice.select(alice.masterID)
+        bob.select(bob.masterID)
+        try await wait("ready to create a branch") {
+            alice.synced && bob.synced && writer.string == guest.string && !writer.string.isEmpty
+        }
+        let git = GitRunner(folder: alice.root)
+        func commit(_ message: String) async throws {
+            try git.run(["add", "--", "main.tex"])
+            try git.run([
+                "-c", "core.hooksPath=/dev/null", "-c", "user.name=Test Writer",
+                "-c", "user.email=writer@example.invalid", "-c", "commit.gpgSign=false",
+                "commit", "-m", message,
+            ])
+            // A real commit briefly holds index.lock. Wait for the service
+            // to process that filesystem event and confirm it's clear.
+            var saved = false
+            alice.saveNow { saved = true }
+            try await wait("checkout clear after commit") {
+                saved && !alice.checkoutBlocked && writer.isEditable && alice.synced
+            }
+        }
+        try await commit("Main version")
+        let original = writer.string
+        let title = "Cosets and partitions"
+        let label = "A proof by counting"
+        try require(original.contains(title), "Missing example title")
+        alice.showLiveBranches()
+        try await wait("Mac live branch chooser") { window.attachedSheet != nil && alice.git.state.repository }
+        alice.createBranch("proof")
+        try await wait("Mac switch to proof") {
+            !alice.switchingBranch && alice.liveName == "proof" && writer.isEditable
+                && alice.git.state.branch == "proof" && window.attachedSheet == nil
+                && bob.liveBranches.contains { $0.id == alice.liveID && $0.author == "noether" }
+        }
+        let draftID = alice.liveID
+        try require(!draftID.isEmpty && bob.liveID.isEmpty && !writer.history.canUndo, "Undo escaped main")
+        try require(writer.string == original && guest.string == original, "Missing fork text")
+        writer.replace((writer.string as NSString).range(of: title), with: label)
+        guest.replace(NSRange(location: 0, length: 0), with: "% on main\n")
+        let main = "% on main\n" + original
+        let proof = original.replacingOccurrences(of: title, with: label)
+        try await wait("two live branches with separate previews", timeout: 18) {
+            alice.synced && bob.synced && alice.peers.isEmpty && bob.peers.isEmpty
+                && writer.string == proof && guest.string == main
+                && alice.preview?.document?.page(at: 0)?.string?.contains(label) == true
+                && bob.preview?.document?.page(at: 0)?.string?.contains(title) == true
+        }
+        capture(window, "BranchEditor")
+        try await commit("An alternative proof")
+        writer.replace(NSRange(location: 0, length: 0), with: "% ahead of Git\n")
+        alice.showLiveBranches()
+        try await wait("live branches visible") { window.attachedSheet != nil && alice.synced }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "LiveBranches") }
+        alice.switchBranch(to: "")
+        try await wait("coauthors together on original Git branch", timeout: 18) {
+            alice.synced && alice.liveID.isEmpty && alice.git.state.branch == "main" && !alice.switchingBranch
+                && writer.isEditable && writer.string == main && guest.string == main && !alice.peers.isEmpty
+                && alice.preview?.document?.page(at: 0)?.string?.contains(title) == true
+        }
+        try require(!writer.history.canUndo, "An old undo followed the writer to main")
+        bob.switchBranch(to: draftID)
+        let current = "% ahead of Git\n" + proof
+        try await wait("coauthor on a live branch without local Git") {
+            bob.liveID == draftID && bob.synced && guest.string == current && guest.isEditable
+        }
+        guest.replace(NSRange(location: 0, length: 0), with: "% reviewed\n")
+        let revised = "% reviewed\n" + current
+        try await wait("later proof saved by second writer") {
+            alice.synced && bob.synced && guest.string == revised && writer.string == main
+        }
+        alice.switchBranch(to: draftID)
+        try await wait("newer shared version over local proof checkout") {
+            alice.liveID == draftID && alice.git.state.branch == "proof" && writer.string == revised
+                && writer.isEditable && alice.peers.first?.name == "hilbert"
+                && bob.peers.first?.name == "noether"
+        }
+        let head = try git.run(["show", "HEAD:main.tex"], trim: false)
+        let disk = try String(contentsOf: alice.root.appendingPathComponent("main.tex"), encoding: .utf8)
+        try require(head == proof && disk == revised, "The Git commit or its live overlay was changed")
+        alice.switchBranch(to: "")
+        bob.switchBranch(to: "")
+        try await wait("Mac writers return to main") {
+            alice.synced && bob.synced && alice.liveName == "main" && bob.liveName == "main"
+                && writer.string == main && guest.string == main && writer.isEditable && guest.isEditable
+        }
+        try require(alice.issue.isEmpty && bob.issue.isEmpty, "Branch issue \(alice.issue) \(bob.issue)")
+        output("PASS  Mac live branches, Git overlays, separate undo, PDFs and cursors, and a guest without Git")
+    }
+
+    @MainActor static func checkCheckout(
+        _ p: Project, _ writer: SourceView, _ guest: SourceView, _ window: NSWindow
+    ) async throws {
+        let git = GitRunner(folder: p.root)
+        try git.run(["init", "-b", "main"])
+        try git.run([
+            "-c", "core.hooksPath=/dev/null", "-c", "user.name=Test Writer",
+            "-c", "user.email=writer@example.invalid", "-c", "commit.gpgSign=false",
+            "commit", "--allow-empty", "-m", "New draft",
+        ])
+        var pinned = false
+        p.saveNow { pinned = true }
+        try await wait("pinned checkout") { pinned && writer.isEditable && p.synced }
+        // Simulate an edit that the editor accepts just before the disk scan
+        // notices an index lock. The service must publish a retry transition.
+        let lock = p.root.appendingPathComponent(".git/index.lock")
+        let prior = writer.string
+        try Data().write(to: lock, options: .withoutOverwriting)
+        writer.replace(NSRange(location: prior.utf16.count, length: 0), with: "% first\n")
+        writer.replace(NSRange(location: writer.string.utf16.count, length: 0), with: "% second\n")
+        try await wait("outbox paused for Git") { p.unsent == 2 && p.checkoutBlocked && !writer.isEditable }
+        try FileManager.default.removeItem(at: lock)
+        try await wait("queued changes sent after index unlock") {
+            p.synced && p.unsent == 0 && writer.isEditable && p.issue.isEmpty
+                && writer.string == prior + "% first\n% second\n" && guest.string == writer.string
+        }
+        try git.run(["-c", "core.hooksPath=/dev/null", "switch", "-c", "experiment"])
+        try await wait("Git switch makes project read only") {
+            p.checkoutBlocked && !writer.isEditable && p.syncError.contains("Return to main")
+        }
+        if let view = window.contentView {
+            var area = view.bounds
+            area.size.height = 140
+            if !view.isFlipped { area.origin.y = view.bounds.maxY - area.height }
+            capture(view, in: area, "GitCheckout")
+        }
+        try git.run(["-c", "core.hooksPath=/dev/null", "switch", "main"])
+        try await wait("return to pinned checkout") { !p.checkoutBlocked && writer.isEditable && p.synced }
+        output("PASS  Git checkout warning, read-only editor and automatic return to the shared branch")
+    }
+}
+
+extension QA {
+    @MainActor static func checkFileSteps(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView
+    )
+        async throws
+    {
+        guard let window = alice.window else { throw CosetError("No history window") }
+        let start = (1...1248).map { "% Paragraph \($0).\n" }.joined() + "\\section{Group actions}\n\n"
+        let lemma = "The orbit of $x$ is in bijection with $G/G_x$.\n"
+        let proof = "\\begin{proof}\nThe map $gG_x \\mapsto gx$ is well defined and bijective.\n\\end{proof}\n"
+        try alice.makeFile("sections/orbits.tex", text: start)
+        let id = alice.activeID
+        try await wait("long source ready") { bob.sources[id] == start && alice.synced }
+        bob.select(id)
+        writer.replace(NSRange(location: start.utf16.count, length: 0), with: lemma)
+        try await wait("first orbit revision") { guest.string == start + lemma && alice.synced }
+        // Another file changes between these two revisions. A project
+        // sequence minus one would pick the wrong baseline.
+        try bob.makeFile("notes/revision.txt", text: "Check the orbit notation.")
+        let note = bob.activeID
+        try await wait("interleaved event") { alice.file(note) != nil && bob.synced }
+        bob.select(id)
+        let before = start + lemma
+        writer.replace(NSRange(location: before.utf16.count, length: 0), with: proof)
+        let after = before + proof
+        for n in 1...78 {
+            writer.replace(NSRange(location: writer.string.utf16.count, length: 0), with: "% \(n)\n")
+        }
+        // Every older comparison with today's file will start with the
+        // same new title. Step-by-step browsing must show only the proof.
+        writer.replace((writer.string as NSString).range(of: "Group actions"), with: "Orbits and stabilizers")
+        let live = writer.string
+        try await wait("82 revisions settled", timeout: 20) { guest.string == live && alice.synced && bob.synced }
+        alice.showHistory(id)
+        guard let browser = alice.historyBrowser else { throw CosetError("Missing File History browser") }
+        try await wait("grouped typing starts at its predecessor") {
+            !browser.loading && browser.comparison?.readOnly == true && browser.comparison?.selected == live
+        }
+        try require(
+            browser.comparison?.baseline == start && browser.comparison?.version.count == 81,
+            "Grouped comparison missed the beginning of a typing burst")
+        guard let burst = browser.revisions.first, let firstStep = burst.members.last else {
+            throw CosetError("Missing steps in a grouped revision")
+        }
+        try require(burst.members.count == 81, "A group was cut at the 80-row page boundary")
+        try require(
+            burst.author.username == "noether" && burst.members.allSatisfy { $0.author.username == "noether" },
+            "The group and its individual edits should show the same writer")
+        browser.inspect(burst)
+        try await wait("group and final step use distinct baselines") {
+            !browser.loading && browser.comparison?.version.id == burst.members.first?.id
+                && browser.comparison?.diff.changes.first?.line == 1249
+                && browser.comparison?.selected == live && browser.comparison?.baseline != start
+        }
+        browser.select(firstStep)
+        try await wait("first step in group") {
+            !browser.loading && browser.comparison?.baseline == start && browser.comparison?.selected == before
+        }
+        browser.toggleMembers(burst)
+        try await wait("collapse returns to net change") {
+            !browser.loading && browser.selection == burst.id && browser.openGroups.isEmpty
+                && browser.comparison?.baseline == start && browser.comparison?.selected == live
+        }
+        browser.toggleGrouping()
+        try await wait("unfolded first page") {
+            !browser.loading && browser.more && browser.revisions.count == 80 && browser.comparison != nil
+        }
+        let edge = browser.revisions.last!
+        browser.select(edge)
+        try await wait("predecessor across page boundary") {
+            browser.comparison?.version.id == edge.id && browser.comparison?.selected == after
+                && browser.comparison?.baseline == before && !browser.loading
+        }
+        guard let pair = browser.comparison, let prior = pair.previous else {
+            throw CosetError("No preceding page")
+        }
+        try require(
+            edge.seq - prior.seq > 1 && pair.diff.changes.count == 1
+                && pair.diff.changes[0].inserted == proof && pair.diff.changes[0].line == 1252
+                && browser.revisions.count == 80 && browser.more, "Wrong change or pagination jump")
+        browser.load(older: true)
+        try await wait("older entries") { !browser.loading && browser.revisions.count == 82 && !browser.more }
+        browser.select(browser.revisions.last!)
+        try await wait("first available version") {
+            browser.comparison?.first == true && browser.display == .version
+                && browser.comparison?.selected == start
+        }
+        browser.select(browser.revisions[2])
+        browser.select(browser.revisions[1])
+        browser.select(edge)
+        try await wait("latest click wins") {
+            browser.comparison?.version.id == edge.id && browser.comparison?.baseline == before
+                && browser.comparison?.selected == after && !browser.loading
+        }
+        guest.replace(NSRange(location: 0, length: 0), with: "% Coauthor note.\n")
+        try await wait("live typing leaves earlier comparison intact") {
+            writer.string == "% Coauthor note.\n" + live && !browser.changed
+                && browser.comparison?.baseline == before
+        }
+        browser.compare(with: .current)
+        try await wait("compare with current uses latest text") {
+            browser.comparison?.selected == after && browser.comparison?.baseline == writer.string
+                && browser.comparison?.readOnly == false && !browser.changed
+        }
+        try require((browser.comparison?.diff.changes.count ?? 0) > 1, "Missing current differences")
+        browser.chosen.insert(0)
+        browser.compare(with: .previous)
+        try await wait("switch clears proposal") {
+            browser.comparison?.readOnly == true && browser.chosen.isEmpty && browser.comparison?.selected == after
+        }
+        // Capture the newest two steps near the top of the list.
+        browser.select(browser.revisions.first!)
+        try await wait("latest title change") {
+            browser.comparison?.selected == live && browser.comparison?.diff.changes.first?.line == 1249
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "RevisionChanges") }
+        browser.display = .version
+        try await Task.sleep(nanoseconds: 300_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "RevisionAfter") }
+        alice.sheet = nil
+        try await wait("close revision browser") { window.attachedSheet == nil }
+        // Recreate a series of delete/paste and undo/redo operations. Every
+        // draft must remain readable and recoverable without a live edit.
+        let unchanged = writer.string
+        let title = "Orbits and stabilizers"
+        let alternate = "An orbit of a group action"
+        let offset = (unchanged as NSString).range(of: title).location
+        let draft = unchanged.replacingOccurrences(of: title, with: alternate)
+        let blank = unchanged.replacingOccurrences(of: title, with: "")
+        writer.history.beginUndoGrouping()
+        writer.replace(NSRange(location: offset, length: title.utf16.count), with: "")
+        writer.replace(NSRange(location: offset, length: 0), with: alternate)
+        writer.history.endUndoGrouping()
+        for i in 0..<4 {
+            if i > 0 { writer.history.redo() }
+            try require(writer.string == draft, "A grouped edit lost text")
+            writer.history.undo()
+            try require(writer.string == unchanged, "Undo did not put the entire title back")
+        }
+        try await wait("cancelled edits synced") {
+            alice.unsent == 0 && guest.string == unchanged && alice.synced && bob.synced
+        }
+        alice.showHistory(id)
+        guard let folded = alice.historyBrowser else { throw CosetError("Missing grouped history") }
+        try await wait("a cancelled group and its predecessor") {
+            window.attachedSheet != nil && !folded.loading && folded.revisions.count > 1
+                && folded.comparison?.version.id == folded.revisions[1].id
+        }
+        let cycle = folded.revisions[0]
+        try require(
+            cycle.members.count == 16 && cycle.unchangedSince == folded.revisions[1].seq,
+            "Lost a draft or folded a change by another writer")
+        folded.select(cycle)
+        try await wait("read-only net effect of the cycle") {
+            !folded.loading && folded.comparison?.baseline == unchanged
+                && folded.comparison?.selected == unchanged && folded.comparison?.diff.changes.isEmpty == true
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "HistoryGrouped") }
+        folded.inspect(cycle)
+        try await wait("latest step in the cycle") { !folded.loading && folded.comparison?.baseline == blank }
+        folded.select(cycle.members[2])
+        try await wait("intermediate draft in a cancelled group") {
+            !folded.loading && folded.comparison?.baseline == blank && folded.comparison?.selected == draft
+                && folded.comparison?.readOnly == true
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "HistorySteps") }
+        folded.compare(with: .current)
+        try await wait("preview one intermediate version") {
+            !folded.loading && folded.comparison?.baseline == unchanged && folded.comparison?.selected == draft
+        }
+        folded.chosen = [0]
+        try require(folded.canApply && folded.proposal?.result == draft, "Could not recover a cancelled draft")
+        folded.toggleMembers(cycle)
+        try await wait("collapse cancels the proposal") {
+            !folded.loading && folded.selection == cycle.id && folded.chosen.isEmpty && !folded.canApply
+        }
+        try require(guest.string == unchanged && writer.string == unchanged, "Reading a group edited the paper")
+        alice.sheet = nil
+        try await wait("close grouped history") { window.attachedSheet == nil }
+        output("PASS  Net changes, individual edits, cancelled drafts and selective recovery preview")
+        try await checkEditOrigin(alice, bob, writer, guest, id: id, other: note)
+        try await checkAuthors(alice, bob, writer, guest, id: id, other: note)
+        try alice.remove(id)
+        try alice.remove(note)
+        try await wait("discard isolated revision example") { bob.file(id) == nil && bob.file(note) == nil }
+        output(
+            "PASS  Individual and grouped revisions, previous page, unrelated files, live edits and guarded restore"
+        )
+    }
+
+    @MainActor static func checkAuthors(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView, id: String, other: String
+    ) async throws {
+        guard let window = alice.window, let scroll = writer.enclosingScrollView else {
+            throw CosetError("No editor for line authors")
+        }
+        func click(_ row: Int, in ruler: LineAuthorRuler, continuation: Bool = false) throws {
+            guard let line = writer.position(writer.starts[row]) else { throw CosetError("Missing source line") }
+            let rect = ruler.convert(line, from: writer)
+            let point = CGPoint(x: ruler.bounds.midX, y: rect.midY + (continuation ? line.height : 0))
+            try require(ruler.bounds.contains(point), "Attribution outside the viewport")
+            try require(
+                ruler.view(ruler, stringForToolTip: 0, point: point, userData: nil).contains("line \(row + 1)\n"),
+                "The author tooltip does not match the visible line")
+            guard
+                let event = NSEvent.mouseEvent(
+                    with: .leftMouseDown, location: ruler.convert(point, to: nil), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1)
+            else { throw CosetError("Missing click event") }
+            ruler.mouseDown(with: event)
+        }
+        let initial = writer.string
+        let mode = alice.layout
+        alice.layout = .source
+        writer.restore(.zero)
+        alice.showLineAuthors = true
+        try await wait("authors for a long paper") {
+            writer.authorRuler?.ready == true && scroll.rulersVisible && writer.authorRuler?.window === window
+        }
+        let paragraph = (initial as NSString).range(of: "% Paragraph 1.")
+        try require(paragraph.location != NSNotFound, "Missing first paragraph")
+        let earlyLine = writer.row(containing: paragraph.location)
+        guard let ruler = writer.authorRuler, let early = ruler.contributions(at: earlyLine).first else {
+            throw CosetError("First revision did not get a link.")
+        }
+        writer.restore(.zero)
+        try require(ruler.bounds.width > 80 && ruler.clipsToBounds, "Missing author gutter \(ruler.bounds)")
+        try require(
+            early.author.username == "noether" && ruler.contributions(at: 1).first?.author.username == "hilbert",
+            "The coauthor's inserted note shifted the original attribution")
+        try click(earlyLine, in: ruler)
+        try await wait("first revision outside the newest 80") {
+            window.attachedSheet != nil && alice.historyBrowser?.comparison?.version.seq == early.revision
+        }
+        try require(
+            alice.historyBrowser?.comparison?.first == true && alice.historyBrowser?.listCurrent == false,
+            "A link to the first revision should not claim it's the latest")
+        alice.sheet = nil
+        try await wait("close first linked edit") { window.attachedSheet == nil }
+        try require(writer.string == initial && initial == guest.string, "Inspecting a line wrote to the paper")
+        let start = #"""
+            \section{Cosets and orbits}
+            Let $G$ act on a set $X$ and let $x\in X$.
+            Write $G_x$ for the stabilizer of $x$.
+
+            \begin{proposition}
+            The orbit of $x$ is in bijection with $G/G_x$.
+            \end{proposition}
+
+            """# + "\n"
+        let proof = #"""
+            \begin{proof}
+            Send a coset $gG_x$ to the point $gx$.
+            Two elements $g,h\in G$ have the same image precisely when $h^{-1}g\in G_x$.
+            Hence the map is well defined and injective.
+            Every point of the orbit has this form.
+            \end{proof}
+            """# + "\n"
+        writer.replace(NSRange(location: 0, length: initial.utf16.count), with: start)
+        try require(ruler.contributions(at: 1).isEmpty, "A pending rewrite reused stale attribution")
+        try await wait("short author example") { guest.string == start && alice.synced && ruler.ready }
+        guest.replace(NSRange(location: start.utf16.count, length: 0), with: proof)
+        try await wait("shared proof attribution") {
+            writer.string == start + proof && bob.synced
+                && ruler.contributions(at: 9).first?.author.username == "hilbert"
+        }
+        let addition = "left "
+        let pos = (writer.string as NSString).range(of: "coset $gG_x$").location
+        writer.replace(NSRange(location: pos, length: 0), with: addition)
+        let result = (start + proof).replacingOccurrences(of: "a coset", with: "a left coset")
+        try await wait("shared line with two contributors") {
+            guest.string == result && alice.synced && bob.synced
+                && ruler.contributions(at: 9).map { $0.author.username } == ["noether", "hilbert"]
+        }
+        try require(ruler.contributions(at: 8).first?.author.username == "hilbert", "Lost the proof author")
+        writer.restore(.zero)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(writer)
+        try await Task.sleep(nanoseconds: 260_000_000)
+        capture(window, "LineAuthors")
+        alice.layout = .split
+        try await Task.sleep(nanoseconds: 260_000_000)
+        capture(scroll, in: scroll.bounds, "AuthorMargin")
+        guard let wrapped = writer.position(writer.starts[10]), let next = writer.position(writer.starts[11]) else {
+            throw CosetError("Missing wrapped line in split editor")
+        }
+        try require(next.minY > wrapped.maxY, "Expected a wrapped line in the split editor")
+        let menu = ruler.contributorMenu(row: 9)
+        try require(
+            menu.items.count == 3 && menu.items[1].title.hasPrefix("@noether")
+                && menu.items[2].title.hasPrefix("@hilbert"), "Missing contributor menu")
+        menu.performActionForItem(at: 2)
+        try await wait("click through to the exact proof addition") {
+            guard let pair = alice.historyBrowser?.comparison else { return false }
+            return window.attachedSheet != nil && pair.version.author.username == "hilbert"
+                && pair.baseline == start && pair.selected == start + proof && pair.readOnly
+        }
+        try await Task.sleep(nanoseconds: 230_000_000)
+        if let sheet = window.attachedSheet { capture(sheet, "AuthorHistory") }
+        alice.historyBrowser?.showAll()
+        try await wait("return to all versions") {
+            alice.historyBrowser?.focusedRevision == nil && alice.historyBrowser?.comparison?.selected == result
+                && alice.historyBrowser?.comparison?.version.author.username == "noether"
+        }
+        alice.sheet = nil
+        try await wait("dismiss author history") { window.attachedSheet == nil }
+        try click(10, in: ruler, continuation: true)
+        try await wait("click on wrapped continuation") {
+            window.attachedSheet != nil && alice.historyBrowser?.comparison?.selected == start + proof
+        }
+        alice.sheet = nil
+        try await wait("dismiss wrapped line author") { window.attachedSheet == nil }
+        alice.select(other)
+        try await wait("switch author tabs") {
+            writer.fileID == other && ruler.contributions(at: 0).first?.author.username == "hilbert"
+        }
+        menu.performActionForItem(at: 1)
+        try require(alice.historyBrowser == nil, "An old contributor link crossed tabs")
+        alice.select(id)
+        try await wait("restore attribution after tab switch") {
+            writer.fileID == id && ruler.contributions(at: 9).count == 2
+        }
+        alice.showLineAuthors = false
+        alice.layout = mode
+        try await wait("disable line authors") { !scroll.rulersVisible && !ruler.ready }
+        try require(writer.string == result && guest.string == result, "The author gutter changed the text")
+        output(
+            "PASS  Mac line authors, mixed lines, exact edit links across pages, tab isolation and no stale clicks")
+    }
+
+    @MainActor static func checkEditOrigin(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView, id: String, other: String
+    ) async throws {
+        func request(_ p: Project, _ body: JSON) async throws -> JSON {
+            try await withCheckedThrowingContinuation { continuation in
+                p.service.send(body) { continuation.resume(with: $0) }
+            }
+        }
+        func positions(_ p: Project) async throws -> [Int] {
+            let result = try await request(p, ["op": "history", "id": id, "expanded": true])
+            return result.array("revisions").map { $0.int("seq") }
+        }
+        let part = String(repeating: "A distinct lemma.\n", count: 59) + "End of lemma"
+        let paragraph = String(repeating: "The stabilizer fixes the base point.\n", count: 22) + "QED."
+        let footer = "\nSome later text by the coauthor.\n"
+        let base = writer.string + part + footer
+        writer.replace(NSRange(location: writer.string.utf16.count, length: 0), with: part + footer)
+        try await wait("new passage settled") {
+            guest.string == base && alice.unsent == 0 && alice.synced && bob.synced
+        }
+        let oldA = try await positions(alice)
+        let oldB = try await positions(bob)
+        let note = "% Earlier note.\n"
+        guest.setSelectedRange((guest.string as NSString).range(of: part))
+        writer.replace(NSRange(location: 0, length: 0), with: note)
+        try await wait("shifted remote selection") { guest.string == note + base && alice.synced && bob.synced }
+        try require(
+            guest.selectedRange() == (guest.string as NSString).range(of: part),
+            "Selection moved to a different passage")
+        // Use a private pasteboard. Never touch the user's clipboard.
+        let paste = NSPasteboard.withUniqueName()
+        defer { paste.releaseGlobally() }
+        paste.setString(paragraph, forType: .string)
+        let accepted = guest.readSelection(from: paste, type: .string)
+        let final = note + base.replacingOccurrences(of: part, with: paragraph)
+        try require(accepted && guest.string == final, "AppKit replaced a different passage")
+        try await wait("selection replacement synced") {
+            writer.string == final && guest.string == final && bob.unsent == 0 && alice.synced && bob.synced
+        }
+        let editsA = try await positions(alice)
+        let editsB = try await positions(bob)
+        let n = editsA.prefix { $0 > oldA[0] }.count
+        let m = editsB.prefix { $0 > oldB[0] }.count
+        output("INFO  One coauthor insertion plus one native selection paste produced \(n) and \(m) records")
+        try require(n == m && (2...3).contains(n), "Unexpected number of writes from an insertion and paste")
+
+        bob.sharing(["op": "pause"])
+        try await wait("pause for echo test") { bob.paused }
+        for p in [alice, bob] {
+            p.select(other)
+            p.select(id)
+            _ = try await request(p, ["op": "flush"])
+        }
+        bob.sharing(["op": "resume"])
+        try await wait("resume for echo test") { !bob.paused && bob.synced && alice.synced }
+        for _ in 0..<3 {
+            for p in [alice, bob] {
+                _ = try await request(p, ["op": "flush"])
+                _ = try await request(p, ["op": "history", "id": id, "members": true])
+            }
+        }
+        let afterA = try await positions(alice)
+        let afterB = try await positions(bob)
+        try require(
+            editsA == afterA && editsB == afterB && guest.string == final && writer.string == final,
+            "Redisplay, projection, history or reconnection created an unrequested edit")
+        output(
+            "PASS  Remote selection, native paste, tab changes, saves, reconnect and history generated no extra edits"
+        )
     }
 }

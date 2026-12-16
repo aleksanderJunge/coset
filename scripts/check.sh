@@ -12,6 +12,17 @@ common=(-swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos14.0"
     -import-objc-header mac/Bridge.h -L .build/check-service/release -lcoset_core mac/Coset/Bridge.swift)
 swiftc "${common[@]}" -D COSET_QA mac/Coset/Account.swift mac/Coset/Directory.swift tests/DirectorySmoke.swift -o .build/DirectorySmoke
 python3 -B tests/replicas.py
+python3 -B tests/history.py
+python3 -B tests/timeline.py
+python3 -B tests/checkout.py
+python3 -B tests/branches.py
+if command -v gpg >/dev/null && command -v gpgconf >/dev/null; then
+    python3 -B tests/recovery.py
+else
+    echo "Install GnuPG to include the encrypted relay recovery drill." >&2
+fi
+swiftc "${common[@]}" mac/Coset/{SourceEdit,HistoryDiff}.swift tests/HistorySmoke.swift -o .build/HistorySmoke
+.build/HistorySmoke
 swiftc "${common[@]}" mac/Coset/Git.swift tests/GitSmoke.swift -o .build/GitSmoke
 .build/GitSmoke
 swiftc "${common[@]}" mac/Coset/{Typesetter,FastPreview}.swift tests/NativeSmoke.swift -o .build/NativeSmoke

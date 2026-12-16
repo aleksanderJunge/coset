@@ -99,9 +99,14 @@ pub fn validate_packet(b: &[u8]) -> Result<()> {
 /// Make exactly one initial change. Every replica, including the first Mac,
 /// receives this same encrypted document from the server on first open.
 pub fn seed(body: &str) -> Result<Value> {
+    seed_by(body, None)
+}
+
+pub fn seed_by(body: &str, username: Option<&str>) -> Result<Value> {
     ensure!(body.len() <= 16 * 1024, "Starter file too long");
     let key = RecordKey::fresh();
     let mut doc = Replica::new();
+    doc.set_writer(username)?;
     let base = doc.version();
     doc.new_text("main.tex", body)?;
     let first = key.seal(CHANGE, &doc.delta(&base)?)?;

@@ -289,3 +289,148 @@ fn upgrade_with_two_queued_edits_external_save_and_peer_on_later_pages() -> Resu
     assert!(first.doc.text(&id)? == expected);
     Ok(())
 }
+
+#[test]
+fn external_review_is_private_durable_and_specific_to_the_affected_file() -> Result<()> {
+    let dir = tempdir()?;
+    let db = tempdir()?;
+    let path = dir.path().join("proof.tex");
+    let other = dir.path().join("intro.tex");
+    let original = "First section.\nA lemma about the quotient group.\nIts next consequence follows immediately.\nLast section.\n";
+    let incoming = original.replace("Its next", "Here is the complete proof.\nIts next");
+    let outside = original
+        .replace("First", "My first")
+        .replace("Last", "My last");
+    fs::write(&path, original)?;
+    fs::write(&other, "Introduction.")?;
+    let mut w = Workspace::open(dir.path(), db.path())?;
+    w.reconcile()?;
+    let mut peer = Replica::load(&w.doc.snapshot())?;
+    let id = peer
+        .entries()?
+        .into_iter()
+        .find(|f| f.path == "proof.tex")
+        .unwrap()
+        .id;
+    let intro = peer
+        .entries()?
+        .into_iter()
+        .find(|f| f.path == "intro.tex")
+        .unwrap()
+        .id;
+    let base = peer.version();
+    peer.update(&id, &incoming)?;
+    w.receive(CHANGE, &peer.delta(&base)?, Some("relay"))?;
+    w.reconcile()?;
+    assert_eq!(fs::read_to_string(&path)?, incoming);
+
+    // A truly unrelated save on another file must continue to work, including
+    // reverting a local edit made just after the coauthor's update.
+    let mut local = Replica::load(&w.doc.snapshot())?;
+    let base = local.version();
+    local.update(&intro, "Better introduction.")?;
+    w.receive(CHANGE, &local.delta(&base)?, None)?;
+    w.reconcile()?;
+    fs::write(&other, "Introduction.")?;
+    w.reconcile()?;
+    assert_eq!(w.doc.text(&intro)?, "Introduction.");
+    assert!(w.reviews()?.is_empty());
+
+    let seq = w.store.latest()?;
+    for _ in 0..3 {
+        fs::write(&path, &outside)?;
+        w.reconcile()?;
+        assert_eq!(fs::read_to_string(&path)?, incoming);
+        assert_eq!(w.reviews()?.len(), 1);
+        assert_eq!(w.store.latest()?, seq);
+    }
+    let pending = w.reviews()?[0].clone();
+    let token = pending["token"].as_str().unwrap();
+    assert!(w.review(&intro, token).is_err());
+    assert_eq!(w.review(&id, token)?["text"], outside);
+    drop(w);
+    let mut w = Workspace::open(dir.path(), db.path())?;
+    w.reconcile()?;
+    assert_eq!(w.reviews()?[0], pending);
+    assert_eq!(fs::read_dir(db.path().join("Recovered"))?.count(), 2);
+    let refreshed = incoming
+        .replace("First", "My first")
+        .replace("Last", "My last");
+    fs::write(&path, &refreshed)?;
+    w.reconcile()?;
+    assert_eq!(w.doc.text(&id)?, refreshed);
+    assert_eq!(w.reviews()?.len(), 1);
+    // Repeated autosave of an already held draft cannot sneak onto the wire.
+    let latest = w.store.latest()?;
+    fs::write(&path, &outside)?;
+    w.reconcile()?;
+    assert_eq!(w.store.latest()?, latest);
+    assert_eq!(w.doc.text(&id)?, refreshed);
+    w.dismiss(&id, token)?;
+    assert!(w.reviews()?.is_empty());
+    assert_eq!(w.store.latest()?, latest);
+    assert!(w.dismiss(&id, token).is_err());
+    assert_eq!(fs::read_dir(db.path().join("Recovered"))?.count(), 3);
+    Ok(())
+}
+
+#[test]
+fn linked_worktree_pins_its_own_head_and_skips_partial_checkouts() -> Result<()> {
+    let dir = tempdir()?;
+    let db = tempdir()?;
+    let repo = dir.path().canonicalize()?;
+    let tree = repo.join("writing");
+    let paper = tree.join("chapter");
+    let meta = repo.join("archive/.git/worktrees/writing");
+    fs::create_dir_all(&paper)?;
+    fs::create_dir_all(&meta)?;
+    fs::write(
+        tree.join(".git"),
+        "gitdir: ../archive/.git/worktrees/writing\n",
+    )?;
+    fs::write(meta.join("gitdir"), format!("{}/.git\n", tree.display()))?;
+    fs::write(meta.join("HEAD"), "ref: refs/heads/draft\n")?;
+    fs::write(repo.join("archive/.git/HEAD"), "ref: refs/heads/main\n")?;
+    let file = paper.join("main.tex");
+    fs::write(&file, "Shared proof")?;
+    let mut w = Workspace::open(&paper, db.path())?;
+    w.reconcile()?;
+    let first = w.store.latest()?;
+    let id = w.doc.entries()?.remove(0).id;
+    fs::write(meta.join("index.lock"), "")?;
+    fs::write(&file, "Files halfway through a checkout")?;
+    assert!(w.reconcile().is_err());
+    fs::write(meta.join("HEAD"), "ref: refs/heads/experiments\n")?;
+    fs::remove_file(meta.join("index.lock"))?;
+    assert!(w
+        .reconcile()
+        .unwrap_err()
+        .to_string()
+        .contains("Return to draft"));
+    drop(w);
+    let mut w = Workspace::open(&paper, db.path())?;
+    assert!(w.reconcile().is_err());
+    assert_eq!(w.doc.text(&id)?, "Shared proof");
+    assert_eq!(w.store.latest()?, first);
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        "Files halfway through a checkout"
+    );
+    fs::write(
+        meta.join("gitdir"),
+        format!("{}/.git\n", repo.join("archive").display()),
+    )?;
+    assert!(w.check_branch().unwrap_err().to_string().contains("verify"));
+    fs::remove_file(tree.join(".git"))?;
+    assert!(w.reconcile().is_err());
+    fs::write(
+        tree.join(".git"),
+        "gitdir: ../archive/.git/worktrees/writing\n",
+    )?;
+    fs::write(meta.join("gitdir"), "../../../../writing/.git\n")?;
+    fs::write(meta.join("HEAD"), "ref: refs/heads/draft\n")?;
+    fs::write(&file, "Shared proof")?;
+    w.reconcile()?;
+    assert_eq!(w.store.latest()?, first);
+    Ok(())
+}

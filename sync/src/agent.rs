@@ -1,9 +1,10 @@
 //! One writer per project. Messages on the local, user-only Unix socket are
 //! JSON lines. The native app uses the same protocol as third-party editors.
+use crate::branches::Packet;
 use crate::disk::{mkdir_private, Workspace};
 use crate::net::{Event, Input, Signal};
 use crate::sharing::Sharing;
-use crate::store::{ASSET, CHANGE};
+use crate::store::{Origin, ASSET, CHANGE};
 use anyhow::{bail, ensure, Context, Result};
 use coset_core::{decode, digest, editor, encode, uid};
 use fs2::FileExt;
@@ -99,22 +100,34 @@ fn send(clients: &mut Clients, who: &str, value: Value) {
 }
 struct Agent {
     folder: Workspace,
+    history: crate::history::Reader,
+    reviews: Vec<Value>,
     sharing: Sharing,
     clients: Clients,
     last_disk: Instant,
     last_checkpoint: i64,
     disk_pending: Option<Instant>,
     alert: Option<String>,
+    checkout_blocked: bool,
     last_status: Value,
     menu_state: Option<Value>,
     running: bool,
     last_activity: Instant,
 }
 impl Agent {
+    fn hello(&mut self) -> Value {
+        json!({"type":"hello","version":1,"data":encode(&self.folder.doc.snapshot()),
+                "root":self.folder.root,"state":self.folder.draft_state(),
+                "projectState":self.folder.home,"status":self.status()})
+    }
+
     fn status(&self) -> Value {
-        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(),"diskVersion":2,
+        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(&self.folder.store),"diskVersion":7,
+               "live":self.folder.store.branch_status().ok(),
+               "switchPending":self.folder.switch_pending().unwrap_or(true),
                "disk":if self.alert.is_some(){"attention"}else if self.disk_pending.is_some(){"writing"}else{"saved"},
-               "error":self.alert,"warnings":self.folder.warnings,"rules":self.folder.rules(),"seq":self.folder.store.latest().unwrap_or(-1)})
+               "checkoutBlocked":self.checkout_blocked,"error":self.alert,"warnings":self.folder.warnings,"reviews":self.reviews,
+               "rules":self.folder.rules(),"seq":self.folder.store.latest().unwrap_or(-1)})
     }
     fn notify(&mut self) {
         let s = self.status();
@@ -132,7 +145,7 @@ impl Agent {
         let value = if s["sync"]["background"] == true {
             json!({"root":self.folder.root,"pid":s["pid"],
                    "online":s["sync"]["online"],"paused":s["sync"]["paused"],
-                   "attention":self.alert.is_some() || !self.folder.warnings.is_empty()})
+                   "attention":self.alert.is_some() || !self.folder.warnings.is_empty() || !self.reviews.is_empty()})
         } else {
             Value::Null
         };
@@ -166,18 +179,20 @@ impl Agent {
         let _ = self.sharing.signal.send(Signal::Changed);
     }
     fn scan(&mut self) -> Result<()> {
+        self.folder.doc.set_writer(self.sharing.username())?;
         self.last_disk = Instant::now();
         self.disk_pending = None;
         let mut seq = self.folder.store.latest()?;
         let result = self.folder.reconcile();
+        let reviews = self.folder.reviews();
         // This is the single writer. Forward exactly the changes already
         // journaled by this scan, even if a later file failed to import.
-        while let Some(record) = self.folder.store.next(seq, "")? {
-            seq = record.seq;
-            if record.kind == CHANGE {
-                self.publish(&record.bytes, None);
-            }
+        while let Some((at, data)) = self.folder.store.next_edit(seq)? {
+            seq = at;
+            self.publish(&data, None);
         }
+        let result = result.and(reviews.map(|rows| self.reviews = rows));
+        self.checkout_blocked = result.is_err() && self.folder.check_branch().is_err();
         self.alert = result.as_ref().err().map(|e| format!("{e:#}"));
         let latest = self.folder.store.latest()?;
         if latest - self.last_checkpoint >= 384 {
@@ -187,6 +202,42 @@ impl Agent {
         self.notify();
         result
     }
+    fn incoming(&mut self, kind: u8, body: &[u8], epoch: &str) -> Result<()> {
+        let store = &self.folder.store;
+        if store.contains_packet(kind, &digest(body))? {
+            return Ok(());
+        }
+        let active = store.branch_id();
+        let edit = if kind == CHANGE {
+            active.is_empty().then_some(body)
+        } else {
+            match store.packet(body)? {
+                Packet::Asset => {
+                    if self.folder.receive(ASSET, body, Some(epoch))? {
+                        self.mark_dirty();
+                    }
+                    return Ok(());
+                }
+                Packet::Fork(_) => None,
+                Packet::Edit { id, delta } => (id == active).then_some(delta),
+            }
+        };
+        if let Some(delta) = edit {
+            if self.folder.receive(CHANGE, delta, Some(epoch))? {
+                self.publish(delta, None);
+                self.mark_dirty();
+            }
+        } else {
+            // Persist inactive edits before acknowledging them. They must
+            // never pass through the open document, disk watcher or editor.
+            self.folder
+                .store
+                .commit_packet(kind, body, Origin::Remote(epoch), &[])?;
+            self.notify();
+        }
+        Ok(())
+    }
+
     fn event(&mut self, event: Event) {
         if self.sharing.generation != event.generation {
             return;
@@ -198,15 +249,22 @@ impl Agent {
                 epoch,
                 ack,
             } => {
-                let result = self.folder.receive(kind, &body, Some(&epoch));
-                if matches!(result, Ok(true)) {
-                    self.publish(if kind == ASSET { &[] } else { &body }, None);
-                    self.mark_dirty();
-                }
-                let _ = ack.send(result.map(|_| ()));
+                let _ = ack.send(self.incoming(kind, &body, &epoch));
             }
             Input::Presence(bytes) => {
-                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
+                    if v["liveBranch"].as_str().unwrap_or("") != self.folder.store.branch_id() {
+                        return;
+                    }
+                    if !self.folder.store.branch_id().is_empty() {
+                        // The relay supplies the name, never trust the inner payload.
+                        if !v["cursor"].is_object() {
+                            return;
+                        }
+                        let name = v["name"].take();
+                        v = v["cursor"].take();
+                        v["name"] = name;
+                    }
                     multicast(
                         &mut self.clients,
                         json!({"type":"presence","value":v}),
@@ -226,18 +284,54 @@ impl Agent {
             }
         }
     }
+    // A very short checkout can end before the next filesystem scan. Publish
+    // the blocked status immediately so the editor knows to retry its durable
+    // outbox when a clean scan clears the warning.
+    fn check_checkout(&mut self) -> Result<()> {
+        self.folder.check_branch().inspect_err(|err| {
+            self.alert = Some(format!("{err:#}"));
+            self.checkout_blocked = true;
+            self.mark_dirty();
+            self.notify();
+        })
+    }
+
     /// Simple plugins can submit guarded edits without linking a CRDT. The
     /// serialized event loop makes the compare and append one logical action.
     fn apply_edit(&mut self, v: &Value) -> Result<Value> {
-        self.folder.check_branch()?;
+        self.check_checkout()?;
+        self.folder.doc.set_writer(self.sharing.username())?;
         let seq = self.folder.store.latest()?;
-        ensure!(
-            v["seq"].as_i64() == Some(seq),
-            "Stale or missing seq. Read the file again before editing."
-        );
         let id = v["id"].as_str().unwrap_or("");
         let files = self.folder.doc.entries()?;
         let file = files.iter().find(|f| f.id == id);
+        let restore = v["op"] == "restore";
+        // A comparison can outlive an edit to a different chapter. A stamp
+        // covers all concurrent live markers, including renames and deletion.
+        if (restore || v["op"] == "dismiss") && v.get("stamp").is_some() {
+            ensure!(
+                v["seq"].as_i64().is_some_and(|s| s > 0 && s <= seq)
+                    && file.is_some_and(|f| v["stamp"] == f.revision),
+                "The file changed during review. Compare it again."
+            );
+        } else {
+            ensure!(
+                v["seq"].as_i64() == Some(seq),
+                "Stale or missing seq. Read the file again before editing."
+            );
+        }
+        let reviewed = if restore || v["op"] == "dismiss" {
+            v["review"].as_str()
+        } else {
+            None
+        };
+        if v["op"] == "dismiss" {
+            self.folder
+                .dismiss(id, reviewed.context("Missing review")?)?;
+            self.reviews = self.folder.reviews()?;
+            self.notify();
+            return Ok(json!({"seq":seq}));
+        }
         if v["op"] != "create" {
             let f = file.context("File no longer exists")?;
             ensure!(
@@ -285,12 +379,35 @@ impl Agent {
                 );
             }
         }
+        let batch;
+        let command = if restore {
+            ensure!(
+                file.is_some_and(|f| f.is_text()),
+                "Select a source file to restore."
+            );
+            if let Some(token) = reviewed {
+                self.folder.review(id, token)?;
+            }
+            batch = json!({"op":"batchEdit","id":id,"edits":v["edits"],"restoring":true});
+            &batch
+        } else {
+            v
+        };
         let result = (|| -> Result<(Value, Vec<u8>)> {
-            let response = editor::handle(&mut self.folder.doc, v)?;
+            let response = editor::handle(&mut self.folder.doc, command)?;
             let bytes = decode(response["data"].as_str().context("Missing delta")?)?;
             self.folder.validate()?;
             if !bytes.is_empty() {
-                self.folder.store.append(CHANGE, &bytes, None)?;
+                self.folder.store.commit_event(
+                    CHANGE,
+                    &bytes,
+                    if restore {
+                        Origin::Restore(reviewed)
+                    } else {
+                        Origin::Local
+                    },
+                    &[],
+                )?;
             }
             Ok((response, bytes))
         })();
@@ -304,13 +421,131 @@ impl Agent {
         if !bytes.is_empty() {
             self.publish(&bytes, None);
             self.mark_dirty();
+            if reviewed.is_some() {
+                self.reviews = self.folder.reviews()?;
+                self.notify();
+            }
         }
         Ok(json!({"id":response["id"],"seq":self.folder.store.latest()?}))
     }
+    /// A named version is a metadata-only change. Restoring a historical
+    /// file creates one ordinary edit on top of the current graph.
+    fn apply_version(&mut self, v: &Value) -> Result<Value> {
+        self.scan()?;
+        self.folder.doc.set_writer(self.sharing.username())?;
+        let naming = v["op"] == "nameVersion";
+        let version = if naming && v.get("version").is_none() {
+            self.folder.doc.version()
+        } else {
+            crate::timeline::version(v)?
+        };
+        let (bytes, origin) = if naming {
+            let name = v["name"].as_str().context("Choose a version name.")?;
+            (
+                self.folder.doc.bookmark(version.clone(), name)?,
+                Origin::Local,
+            )
+        } else {
+            let id = v["id"].as_str().context("Missing file ID")?;
+            let old = self
+                .folder
+                .doc
+                .entries_at(&version)?
+                .into_iter()
+                .find(|f| f.id == id)
+                .context("This file did not exist in that version.")?;
+            ensure!(
+                self.folder.file_is_allowed(&old.path),
+                "That path is excluded on this Mac."
+            );
+            let latest = self.folder.store.latest()?;
+            let now = self.folder.doc.entries()?.into_iter().find(|f| f.id == id);
+            if let Some(file) = &now {
+                ensure!(
+                    self.folder.file_is_allowed(&file.path),
+                    "That path is excluded on this Mac."
+                );
+                ensure!(
+                    v["stamp"] == file.revision
+                        && v["seq"].as_i64().is_some_and(|s| s > 0 && s <= latest),
+                    "The file changed during review. Compare it again."
+                );
+            } else {
+                ensure!(
+                    v["stamp"].as_str() == Some("") && v["seq"].as_i64() == Some(latest),
+                    "The project changed. Compare it again before bringing back this file."
+                );
+            }
+            if let Some(hash) = &old.blob {
+                let bytes = self
+                    .folder
+                    .store
+                    .asset(hash)?
+                    .context("Waiting for the previous asset to sync.")?;
+                ensure!(digest(&bytes) == *hash, "Could not verify the old asset.");
+            }
+            (
+                self.folder.doc.restore_file(&old, &version)?,
+                Origin::Restore(None),
+            )
+        };
+        ensure!(
+            !bytes.is_empty() && self.folder.record(CHANGE, &bytes, origin)?,
+            "No new version was saved."
+        );
+        self.publish(&bytes, None);
+        self.mark_dirty();
+        Ok(json!({"seq":self.folder.store.latest()?, "version":version}))
+    }
+
+    fn switch_branch(&mut self, op: &str, v: &Value) -> Result<Value> {
+        ensure!(
+            self.clients.len() == 1,
+            "Close other editors connected to this folder before switching live branches."
+        );
+        let result = if op == "retryBranch" {
+            self.folder.recover_switch()
+        } else {
+            self.scan()?;
+            let (to, create) = if op == "createBranch" {
+                (
+                    "",
+                    Some(
+                        v["name"]
+                            .as_str()
+                            .context("Enter a name for the new live branch.")?,
+                    ),
+                )
+            } else {
+                (v["to"].as_str().context("Choose a live branch.")?, None)
+            };
+            self.folder.switch_live(to, create, self.sharing.username())
+        };
+        if let Err(error) = result {
+            if self.folder.switch_pending().unwrap_or(true) {
+                self.alert = Some(format!("{error:#}"));
+                self.checkout_blocked = true;
+                self.notify();
+            }
+            return Err(error);
+        }
+        self.history = crate::history::Reader::default();
+        self.last_checkpoint = self.folder.store.latest().unwrap_or_default();
+        self.reviews.clear();
+        self.alert = None;
+        self.checkout_blocked = false;
+        let _ = self.sharing.signal.send(Signal::Changed);
+        // The reply carries a new snapshot. Never multicast a delta between
+        // branches, even if they happen to have identical current contents.
+        self.mark_dirty();
+        Ok(self.hello())
+    }
+
     async fn command(&mut self, from: &str, v: &Value) -> Result<Value> {
         let op = v["op"].as_str().context("Missing operation")?;
         match op {
             "status" => Ok(self.status()),
+            "createBranch" | "switchBranch" | "retryBranch" => self.switch_branch(op, v),
             "files" => {
                 let mut files = self.folder.doc.entries()?;
                 files.retain(|f| self.folder.file_is_allowed(&f.path));
@@ -319,21 +554,40 @@ impl Agent {
             "snapshot" => Ok(json!({"data":encode(&self.folder.doc.snapshot())})),
             "text" | "mark" | "resolve" => {
                 let id = v["id"].as_str().context("Missing file ID")?;
-                ensure!(
-                    self.folder
-                        .doc
-                        .entries()?
-                        .iter()
-                        .any(|f| f.id == id && self.folder.file_is_allowed(&f.path)),
-                    "No such file in this project"
-                );
+                let stamp = self
+                    .folder
+                    .doc
+                    .entries()?
+                    .into_iter()
+                    .find(|f| f.id == id && self.folder.file_is_allowed(&f.path))
+                    .context("No such file in this project")?
+                    .revision;
                 let mut reply = editor::handle(&mut self.folder.doc, v)?;
                 reply["seq"] = json!(self.folder.store.latest()?);
+                if op == "text" {
+                    reply["stamp"] = json!(stamp);
+                }
                 Ok(reply)
             }
             "edit" | "create" | "rename" | "delete" => self.apply_edit(v),
+            "review" => self.folder.review(
+                v["id"].as_str().context("Missing file ID")?,
+                v["review"].as_str().context("Missing review")?,
+            ),
+            "nameVersion" | "restoreFile" => self.apply_version(v),
+            "restore" | "dismiss" => {
+                // Include unsampled disk writes in the version check.
+                self.scan()?;
+                self.apply_edit(v)
+            }
             "presence" => {
-                let data = serde_json::to_vec(&v["value"])?;
+                let branch = self.folder.store.branch_id();
+                let data = if branch.is_empty() {
+                    serde_json::to_vec(&v["value"])?
+                } else {
+                    // Legacy clients ignore presence messages without a session.
+                    serde_json::to_vec(&json!({"liveBranch":branch,"cursor":v["value"]}))?
+                };
                 ensure!(data.len() <= 4096, "Presence too large");
                 let _ = self.sharing.signal.send(Signal::Presence(data));
                 multicast(
@@ -344,7 +598,7 @@ impl Agent {
                 Ok(json!({}))
             }
             "change" => {
-                self.folder.check_branch()?;
+                self.check_checkout()?;
                 let data = decode(v["data"].as_str().context("Missing edit data")?)?;
                 let token = digest(&data);
                 if let Some(expected) = v["token"].as_str() {
@@ -390,8 +644,7 @@ impl Agent {
         self.last_activity = Instant::now();
         match req {
             Request::Attach(id, tx) => {
-                let hello = json!({"type":"hello","version":1,"data":encode(&self.folder.doc.snapshot()),
-                    "root":self.folder.root,"state":self.folder.home,"status":self.status()});
+                let hello = self.hello();
                 let _ = tx.try_send(Arc::new(hello.to_string()));
                 self.clients.insert(id, tx);
             }
@@ -399,6 +652,75 @@ impl Agent {
                 self.clients.remove(&id);
             }
             Request::Line(id, v) => {
+                // Legacy integrations only know the original draft. A delayed
+                // edit, restore or cursor must never follow a branch switch.
+                if !matches!(
+                    v["op"].as_str(),
+                    Some(
+                        "status"
+                            | "stop"
+                            | "flush"
+                            | "pause"
+                            | "resume"
+                            | "disconnect"
+                            | "background"
+                            | "attach"
+                    )
+                ) && v["branchID"].as_str().unwrap_or("") != self.folder.store.branch_id()
+                {
+                    send(
+                        &mut self.clients,
+                        &id,
+                        json!({"type":"reply","op":v["op"],"rid":v["rid"],
+                        "ok":false,"error":"The live branch changed. Reopen this draft before continuing."}),
+                    );
+                    return;
+                }
+                if matches!(
+                    v["op"].as_str(),
+                    Some(
+                        "history"
+                            | "revision"
+                            | "blame"
+                            | "timeline"
+                            | "versionFiles"
+                            | "versionFile"
+                            | "versionAsset"
+                            | "exportVersion"
+                    )
+                ) {
+                    let Some(client) = self.clients.get(&id).cloned() else {
+                        return;
+                    };
+                    // Reserve space before queuing the read. A stalled client
+                    // must not block other editors or lose a requested reply.
+                    let Ok(slot) = client.try_reserve_owned() else {
+                        self.clients.remove(&id);
+                        return;
+                    };
+                    let header = json!({"type":"reply","op":v["op"],"rid":v["rid"]});
+                    let mut reply = header.clone();
+                    let result = self.history.submit(
+                        &self.folder,
+                        self.sharing.config.is_some(),
+                        &v,
+                        move |result| {
+                            reply["ok"] = json!(result.is_ok());
+                            match result {
+                                Ok(data) => reply["result"] = data,
+                                Err(e) => reply["error"] = json!(format!("{e:#}")),
+                            }
+                            slot.send(Arc::new(reply.to_string()));
+                        },
+                    );
+                    if let Err(e) = result {
+                        let mut reply = header;
+                        reply["ok"] = json!(false);
+                        reply["error"] = json!(format!("{e:#}"));
+                        send(&mut self.clients, &id, reply);
+                    }
+                    return;
+                }
                 let result = self.command(&id, &v).await;
                 if v["op"] != "presence" || result.is_err() || v.get("rid").is_some() {
                     let mut reply =
@@ -433,12 +755,15 @@ pub async fn run(paths: Paths, stay: bool) -> Result<()> {
     let restore = sharing.restore(&folder.store, &folder.home).await;
     let mut agent = Agent {
         folder,
+        history: crate::history::Reader::default(),
+        reviews: Vec::new(),
         clients: BTreeMap::new(),
         sharing,
         last_checkpoint,
         last_disk: Instant::now(),
         disk_pending: None,
         alert: None,
+        checkout_blocked: false,
         last_status: Value::Null,
         menu_state: None,
         running: true,

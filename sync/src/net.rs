@@ -1,5 +1,5 @@
 use crate::store::{Store, PRESENCE};
-use crate::wire::{endpoint, websocket_config, Control, Hello, Member};
+use crate::wire::{endpoint, websocket_config, Control, Hello, Member, Receipt};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use coset_core::records::RecordKey;
 use coset_core::{digest, encode};
@@ -54,6 +54,27 @@ struct Progress {
     epoch: String,
     read: i64,
     sent: i64,
+    #[serde(default)]
+    last_upload: Option<i64>,
+}
+
+fn progress_key(room: &str) -> String {
+    format!(
+        "link:{}",
+        digest(format!("{}-{room}", endpoint()).as_bytes())
+    )
+}
+
+/// Count locally authored changes and assets, including those still in flight.
+/// A durable local write is not a receipt from the remote server.
+pub(crate) fn uploads(db: &Store, room: &str) -> Result<(i64, Option<i64>)> {
+    let state: Progress = db.get(&progress_key(room))?.unwrap_or_default();
+    let count = db.0.query_row(
+        "SELECT count(*) FROM (SELECT 1 FROM events WHERE source IS NULL AND seq>? LIMIT 1001)",
+        [state.sent],
+        |row| row.get::<_, i64>(0),
+    )?;
+    Ok((count, state.last_upload))
 }
 
 impl Link {
@@ -97,10 +118,7 @@ impl Link {
         let mut outgoing = self.signal.subscribe();
         let db = Store::open(&self.home)?;
         let room = self.key.room();
-        let index = format!(
-            "link:{}",
-            digest(format!("{}-{room}", endpoint()).as_bytes())
-        );
+        let index = progress_key(&room);
         let mut state: Progress = db.get(&index)?.unwrap_or_default();
         let (mut ws, _) = timeout(
             Duration::from_secs(12),
@@ -108,11 +126,17 @@ impl Link {
         )
         .await
         .context("Connection timed out")??;
+        // Old helpers persisted the download cursor without the mapping.
+        // Re-read that prefix once. Incoming records deduplicate against the
+        // existing local journal, including edits this Mac uploaded earlier.
+        let same_epoch = db.get::<String>("shared_epoch")?.as_ref() == Some(&state.epoch);
+        let cached = if same_epoch { db.shared_through()? } else { 0 };
         let hello = Hello {
             version: 2,
+            timeline: true,
             room,
             epoch: state.epoch.clone(),
-            after: state.read,
+            after: cached,
             member: self.member.clone(),
         };
         ws.send(Message::Text(serde_json::to_string(&hello)?.into()))
@@ -120,8 +144,13 @@ impl Link {
         let initial = timeout(Duration::from_secs(12), ws.next())
             .await?
             .context("Relay closed")??;
-        let (epoch, through) = match serde_json::from_str::<Control>(initial.to_text()?)? {
-            Control::Welcome { epoch, through } => (epoch, through),
+        let (epoch, through, timeline) = match serde_json::from_str::<Control>(initial.to_text()?)?
+        {
+            Control::Welcome {
+                epoch,
+                through,
+                timeline,
+            } => (epoch, through, timeline),
             Control::Error { message } => bail!("{message}"),
             _ => bail!("Bad relay handshake"),
         };
@@ -129,12 +158,25 @@ impl Link {
             epoch.len() <= 128 && !epoch.is_empty() && through >= 0,
             "Invalid relay epoch"
         );
-        if state.epoch != epoch || state.read > through {
-            state = Progress {
-                epoch: epoch.clone(),
-                read: 0,
-                sent: 0,
-            };
+        if state.epoch != epoch || cached > through || !same_epoch {
+            let tx = db.0.unchecked_transaction()?;
+            if state.epoch != epoch || state.read > through || cached > through {
+                state.sent = 0;
+                state.last_upload = None;
+            }
+            state.read = 0;
+            state.epoch = epoch.clone();
+            db.reset_order(&epoch)?;
+            db.set(&index, &state)?;
+            tx.commit()?;
+        } else {
+            // A 0.4 client may have been used on this folder since our last
+            // connection. Its newer download cursor isn't an indexed position.
+            if state.read > through {
+                state.sent = 0;
+                state.last_upload = None;
+            }
+            state.read = cached;
             db.set(&index, &state)?;
         }
         let mut ticker = interval(Duration::from_secs(8));
@@ -204,13 +246,22 @@ impl Link {
                                     self.emit(Input::Presence(serde_json::to_vec(&v)?)).await?;
                                 }
                             }else{
-                                let (kind,body)=self.key.open(&frame[8..])?;
+                                let (receipt,packet) = if timeline {
+                                    Receipt::read(&frame[8..])?
+                                } else { (None,&frame[8..]) };
+                                let (kind,body)=self.key.open(packet)?;
+                                let hash = digest(&body);
                                 ensure!(kind!=PRESENCE&&seq>state.read,"Out of sequence");
                                 let (tx,rx)=oneshot::channel();
                                 self.emit(Input::Received{kind,body,epoch:epoch.clone(),ack:tx}).await?;
                                 rx.await??;
+                                // A crash between journal append and mapping is safe.
+                                // Never advance the cursor without a durable mapping.
+                                let tx = db.0.unchecked_transaction()?;
+                                db.map_receipt(seq,kind,&hash,receipt.as_ref())?;
                                 state.read=seq;
                                 db.set(&index,&state)?;
+                                tx.commit()?;
                             }
                         }
                         Some(Message::Text(t))=>match serde_json::from_str::<Control>(&t)?{
@@ -219,6 +270,7 @@ impl Link {
                                 pending_bytes-=len;
                                 ensure!(tag==expected,"Invalid receipt");
                                 state.sent=seq;
+                                state.last_upload=Some(crate::store::now_ms());
                                 db.set(&index,&state)?;
                             }
                             Control::Error{message}=>bail!("{message}"),

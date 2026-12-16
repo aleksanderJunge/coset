@@ -10,9 +10,14 @@ struct SheetContent: View {
             case .share: SharePanel(p: p)
             case .log: BuildLog(p: p)
             case .git: GitReview(p: p, git: p.git)
+            case .branches: LiveBranchPanel(p: p, git: p.git)
             case .newFile, .rename, .delete: FileSheet(p: p, action: sheet)
             case .settings: SettingsSheet(p: p)
             case .marks: VimMarksPanel(project: p, marks: p.vimMarks)
+            case .history:
+                if let browser = p.historyBrowser { FileHistoryPanel(p: p, history: browser) }
+            case .projectHistory:
+                if let timeline = p.timeline { ProjectHistoryPanel(p: p, history: timeline) }
             }
             if !p.issue.isEmpty {
                 HStack {

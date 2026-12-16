@@ -2,6 +2,100 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn writer_survives_transfer_and_forks_without_reusing_an_actor() -> Result<()> {
+    use authorship::Authorship;
+    let mut a = Replica::new();
+    assert_eq!(a.writer(), None);
+    for bad in [
+        "",
+        "aa",
+        "Alice",
+        "1writer",
+        "user name",
+        "x\nx",
+        "@user",
+        "abcdefghijklmnopqrstuvwxyz",
+    ] {
+        assert!(a.set_writer(Some(bad)).is_err());
+    }
+    a.set_writer(Some("test_writer2"))?;
+    let id = a.new_text("proof.tex", "A result.")?;
+    let base = a.version();
+    let raw = a.delta(&vec![])?;
+    let first = Authorship::read(&raw, &base).unwrap();
+    assert_eq!(first.username.as_deref(), Some("test_writer2"));
+    let mut b = Replica::load(&a.snapshot())?;
+    assert_eq!(b.writer(), None);
+    let mut c = a.fork();
+    assert_eq!(c.writer(), a.writer());
+    a.set_writer(Some("test_writer2"))?;
+    a.splice(&id, 0, 0, "One. ")?;
+    c.splice(&id, 9, 0, " Two.")?;
+    let edit = a.delta(&base)?;
+    let other = c.delta(&base)?;
+    assert!(Authorship::read(&edit, &base).is_none());
+    assert_eq!(
+        Authorship::read(&edit, &a.version()).unwrap().session,
+        first.session
+    );
+    let fork = Authorship::read(&other, &c.version()).unwrap();
+    assert_eq!(fork.username, first.username);
+    assert_ne!(fork.session, first.session);
+    b.receive(&edit)?;
+    b.receive(&other)?;
+    assert_eq!(b.text(&id)?, "One. A result. Two.");
+    assert_eq!(b.writer(), None);
+    assert!(Authorship::read(&b.delta(&vec![])?, &b.version()).is_none());
+    let both = b.version();
+    b.splice(&id, 0, 0, "Legacy ")?;
+    let legacy = Authorship::read(&b.delta(&both)?, &b.version()).unwrap();
+    assert_eq!(legacy.username, None);
+    b.set_writer(Some("bob"))?;
+    let (version, import) = b.edit_at(&base, |file| file.update(&id, "A long result."))?;
+    assert_eq!(
+        Authorship::read(&import, &version)
+            .unwrap()
+            .username
+            .as_deref(),
+        Some("bob")
+    );
+    b.set_writer(None)?;
+    assert_eq!(b.writer(), None);
+    Ok(())
+}
+
+#[test]
+fn attribution_uses_surviving_text_even_on_identical_lines() -> Result<()> {
+    let mut a = Replica::new();
+    let mut changes = std::collections::HashMap::new();
+    let mut add = |doc: &mut Replica, index| {
+        let hash = Replica::hashes(&doc.version()).unwrap()[0].0;
+        changes.insert(hash, index);
+    };
+    a.set_writer(Some("alice"))?;
+    let id = a.new_text("a.tex", "Ω🌷\nΩ🌷\n\n")?;
+    add(&mut a, 1);
+    a.set_writer(Some("bob"))?;
+    a.splice(&id, 4, 0, "Ω🌷\n")?;
+    add(&mut a, 2);
+    a.splice(&id, 9, 0, " plus ")?;
+    add(&mut a, 3);
+    a.splice(&id, 0, 0, "  ")?;
+    add(&mut a, 4);
+    a.rename(&id, "b.tex")?;
+    add(&mut a, 5);
+    assert_eq!(a.text(&id)?, "  Ω🌷\nΩ🌷\nΩ plus 🌷\n\n");
+    let expected = vec![vec![1], vec![2], vec![3, 1], vec![1], vec![0]];
+    assert_eq!(a.line_sources(&id, &changes)?, expected);
+    let mut b = Replica::load(&a.snapshot())?;
+    assert_eq!(b.line_sources(&id, &changes)?, expected);
+    b.splice(&id, 11, 6, "")?;
+    assert_eq!(b.line_sources(&id, &changes)?[2], vec![1]);
+    assert_eq!(b.line_sources(&id, &Default::default())?, vec![vec![0]; 5]);
+    Ok(())
+}
+
+#[test]
 fn offline_convergence_with_rename_and_cursor() -> Result<()> {
     let mut a = Replica::new();
     let id = a.new_text("sections/test.tex", "The result is significant.")?;
@@ -214,5 +308,125 @@ fn invalid_batches_cannot_apply_one_side_of_a_pair() -> Result<()> {
         assert_eq!(doc.version(), base);
         assert_eq!(doc.text(&id)?, "🌱abc");
     }
+    Ok(())
+}
+
+#[test]
+fn historical_heads_match_individual_replay() -> Result<()> {
+    let mut a = Replica::new();
+    let mut events = Vec::new();
+    let empty = a.version();
+    let other = a.new_text("notes.tex", "A different file")?;
+    events.push(a.delta(&empty)?);
+    let start = a.version();
+    let id = a.new_text("paper.tex", "Lemma 🌱\n")?;
+    events.push(a.delta(&start)?);
+    let shared = a.version();
+    let mut b = a.fork();
+    a.splice(&id, 0, 0, "The ")?;
+    b.splice(&id, b.length(&id)?, 0, "Proof.\n")?;
+    let peer = b.delta(&shared)?;
+    events.push(a.delta(&shared)?);
+    events.push(peer.clone());
+    a.receive(&peer)?;
+    let merged = a.version();
+    a.rename(&id, "part.tex")?;
+    events.push(a.delta(&merged)?);
+    let prior = a.version();
+    a.splice(&other, 0, 1, "The")?;
+    let _mid = a.version();
+    a.splice(&id, 0, 3, "This")?;
+    events.push(a.delta(&prior)?); // Multiple changes in one record.
+    events.push(peer); // Duplicate.
+    let before = a.version();
+    a.splice(&id, 0, 0, "§")?;
+    let first = a.delta(&before)?;
+    let after = a.version();
+    a.splice(&id, 1, 0, "§")?;
+    events.push(a.delta(&after)?); // Arrives before its dependency.
+    events.push(first);
+    events.push(a.snapshot());
+    let last = a.version();
+    let mut concurrent = a.fork();
+    a.remove(&id)?;
+    concurrent.splice(&id, 0, 0, "Survives deletion ")?;
+    events.push(a.delta(&last)?);
+    events.push(concurrent.delta(&last)?);
+
+    for n in [1, 3, events.len()] {
+        let mut reader = Replica::new();
+        let mut ordinary = Replica::new();
+        for group in events.chunks(n) {
+            let points = reader.receive_history(&id, group)?;
+            assert_eq!(points.len(), group.len());
+            for (event, point) in group.iter().zip(points) {
+                ordinary.receive(event)?;
+                assert_eq!(point.heads, ordinary.version());
+                let file = ordinary.entries()?.into_iter().find(|f| f.id == id);
+                assert_eq!(point.marker, file.map(|f| (f.path, f.revision)));
+                if point.marker.is_some() {
+                    assert_eq!(reader.text_at(&id, &point.heads)?, ordinary.text(&id)?);
+                }
+            }
+        }
+        assert!(!reader.missing_dependencies());
+    }
+    Ok(())
+}
+
+#[test]
+fn encrypted_markers_pin_exact_project_heads_and_never_edit_a_file() -> Result<()> {
+    use crate::history::Activity;
+    let mut origin = Replica::new();
+    let mut frames = vec![];
+    let intro = origin.new_text("notes.tex", "A lemma.\n")?;
+    let image = origin.new_asset("diagram.png", &digest(b"original"))?;
+    let initial = origin.entries()?;
+    frames.push(origin.delta(&vec![])?);
+    let version = origin.version();
+    let mut peer = origin.fork();
+    peer.rename(&intro, "part.tex")?;
+    peer.update_asset(&image, &digest(b"revised"))?;
+    peer.mark_external();
+    let remote = peer.delta(&version)?;
+    origin.splice(&intro, 0, 0, "One. ")?;
+    frames.push(origin.delta(&version)?);
+    origin.receive(&remote)?;
+    frames.push(remote);
+    let both = origin.version();
+    assert_eq!(both.len(), 2);
+    let saved = origin.entries()?;
+    origin.remove(&intro)?;
+    frames.push(origin.delta(&both)?);
+    let live = origin.version();
+    for invalid in ["", "  ", "Line\nbreak", &"G".repeat(81)] {
+        assert!(origin.bookmark(both.clone(), invalid).is_err());
+    }
+    assert!(origin.bookmark(vec!["00".repeat(32)], "Invalid").is_err());
+    let label = origin.bookmark(both.clone(), "Draft ∑")?;
+    assert!(!label.is_empty());
+    assert_eq!(origin.version(), live);
+    origin.receive(&label)?;
+    frames.push(label);
+    let mut read = Replica::new();
+    let points = read.receive_project_history(&frames)?;
+    assert_eq!(points[2].1, Activity::External);
+    let Activity::Named(bookmark) = &points[4].1 else {
+        panic!("Missing named version")
+    };
+    assert_eq!(bookmark.title, "Draft ∑");
+    assert_eq!(bookmark.version, both);
+    assert_eq!(read.entries_at(&both)?, saved);
+    assert_eq!(read.entries_at(&version)?, initial);
+    assert_eq!(read.text_at(&intro, &both)?, "One. A lemma.\n");
+    assert_eq!(read.entries()?, origin.entries()?);
+    assert_eq!(read.entries()?.len(), 1);
+    let mut from_disk = Replica::load(&origin.snapshot())?;
+    assert_eq!(from_disk.version(), read.version());
+    let mut cold = Replica::new();
+    cold.receive_project_history(&frames[..4])?;
+    let delta = from_disk.delta(&live)?;
+    let loaded = cold.receive_project_history(&[delta])?;
+    assert_eq!(loaded[0].1, points[4].1);
     Ok(())
 }

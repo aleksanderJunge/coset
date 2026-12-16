@@ -16,7 +16,14 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
     let op = string(request, "op")?;
     let id = request["id"].as_str().unwrap_or("");
     match op {
-        "prepareProject" => records::seed(string(request, "text")?),
+        "prepareProject" => {
+            records::seed_by(string(request, "text")?, request["username"].as_str())
+        }
+        "setWriter" => {
+            let username = string(request, "username")?;
+            replica.set_writer((!username.is_empty()).then_some(username))?;
+            Ok(json!({}))
+        }
         "roomID" => Ok(json!({"room":records::RecordKey::parse(string(request,"key")?)?.room()})),
         "receive" => {
             let before = replica.version();
@@ -77,6 +84,9 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     replica.splice_many(id, &edits)?;
+                    if request["restoring"] == true {
+                        replica.mark_restore();
+                    }
                 }
                 "create" => {
                     out_id = replica.new_text(
@@ -87,6 +97,9 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
                 "rename" => replica.rename(id, string(request, "path")?)?,
                 "delete" => replica.remove(id)?,
                 _ => unreachable!(),
+            }
+            if matches!(op, "create" | "rename" | "delete") {
+                replica.mark_structure();
             }
             let bytes = replica.delta(&base)?;
             Ok(json!({"id":out_id,"data":encode(&bytes),"token":digest(&bytes)}))

@@ -2,6 +2,8 @@
 
 Turn on **Edit → Vim Mode** in a project. Press **i** to type and **Escape** to return to Normal mode. The status bar shows your mode, a pending command and any search text. Turn Vim mode off at any time to resume standard Mac editing. Other writers keep their own settings.
 
+When a change command such as `Vc` or `ciw` removes some text, the live PDF keeps the last page visible until you insert replacement text or leave Insert mode. A coauthor using Coset 0.5 or later gets the same preview behavior for up to four seconds. Source edits still sync immediately. Use **Typeset** for an explicit build at any time.
+
 ## Editing a paper
 
 | Task | Keys |

@@ -84,6 +84,10 @@ struct Sidebar: View {
                 HStack(spacing: 4) {
                     heading("Project", isOn: $projectOpen)
                     Spacer()
+                    ToolButton("clock.arrow.circlepath", "Project history  ⇧⌘H", small: true) {
+                        p.showProjectHistory()
+                    }
+                    .disabled(!p.isConnected)
                     Menu {
                         Button("New File…") {
                             p.targetID = ""
@@ -222,6 +226,7 @@ struct Sidebar: View {
         .contextMenu {
             if let file = node.file {
                 Button("Open") { p.select(file.id) }
+                if file.isSource { Button("Show History…") { p.showHistory(file.id) } }
                 if file.isTeX && p.masterID != file.id { Button("Set as Main Document") { p.setMaster(file) } }
                 Button("Reveal in Finder") { p.reveal(file) }
                 Divider()

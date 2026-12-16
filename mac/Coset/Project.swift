@@ -5,7 +5,7 @@ import SwiftUI
 enum NavigationPane { case files, search, git }
 enum WorkspaceMode { case split, source, paper }
 enum PresentedSheet: String, Identifiable {
-    case share, log, git, newFile, rename, delete, settings, marks
+    case share, log, git, branches, newFile, rename, delete, settings, marks, history, projectHistory
     var id: String { rawValue }
 }
 struct Peer: Identifiable, Equatable {
@@ -15,7 +15,7 @@ struct Peer: Identifiable, Equatable {
     let mark: AnchorPair
     let seq: Int
     let seen: Date
-    let colorIndex: Int
+    let replacing: Bool
     var initials: String {
         name.split(separator: " ").prefix(2).compactMap { $0.first }.map(String.init).joined().uppercased()
     }
@@ -31,24 +31,27 @@ struct Location: Identifiable, Equatable {
 final class Project: ObservableObject {
     let root: URL
     let name: String
-    let replica = Replica()
-    let undoPositions = UndoPositions()
+    private(set) var replica = Replica()
+    private(set) var undoPositions = UndoPositions()
     let service: ServiceClient
-    let typesetter = Typesetter()
+    private(set) var typesetter = Typesetter()
     let vimStatus = VimStatus()
-    private(set) lazy var vimMarks = VimMarks(defaults: defaults, projectKey: projectKey)
+    private(set) lazy var vimMarks = VimMarks(defaults: defaults, projectKey: draftKey)
     let git: GitController
     let session = UUID().uuidString
     let key: String
     let defaults = UserDefaults.standard
     private(set) var state: URL?
     private var outbox: [String: String] = [:]
+    private var pendingOrder = [String]()
     private var presenceCounter = 0
     private var presencePending = false
     private var deferred: [JSON] = []
     private var deferredWork: DispatchWorkItem?
     private var foldersChanged: DispatchWorkItem?
     private var typesetWork: DispatchWorkItem?
+    private enum HeldPreview { case local, incoming }
+    private var heldPreview: HeldPreview?
     private var heartbeat: Timer?
     private var buildTiming = BuildTiming()
     private var syncIssue = ""
@@ -66,6 +69,13 @@ final class Project: ObservableObject {
     private var histories = [String: UndoManager]()
     private var savedMarks = [String: AnchorPair]()
     private var savedPositions = [String: NSRange]()
+    private struct DraftView {
+        let openIDs: [String]
+        let marks: [String: AnchorPair]
+        let positions: [String: NSRange]
+        let scroll: [String: CGPoint]
+    }
+    private var draftViews = [String: DraftView]()
     func history(for id: String) -> UndoManager {
         if let prior = histories[id] { return prior }
         let h = UndoManager()
@@ -91,9 +101,17 @@ final class Project: ObservableObject {
     @Published var activeID = ""
     @Published var masterID = ""
     @Published var sidebar = true
+    @Published var showLineAuthors = false
     @Published var pane: NavigationPane = .files
     @Published var layout: WorkspaceMode = .split
-    @Published var sheet: PresentedSheet?
+    private(set) var historyBrowser: FileHistory?
+    private(set) var timeline: ProjectTimeline?
+    @Published var sheet: PresentedSheet? {
+        didSet {
+            if sheet != .history { historyBrowser = nil }
+            if sheet != .projectHistory { timeline = nil }
+        }
+    }
     @Published var targetID = ""
     @Published var issue = ""
     @Published var notice = ""
@@ -127,10 +145,18 @@ final class Project: ObservableObject {
     @Published var softWrap = true
     @Published var assetRevision = 0
     @Published var joinInProgress = false
+    @Published private(set) var switchingBranch = false
 
     var active: ProjectFile? { file(activeID) }
     var master: ProjectFile? { file(masterID) }
     var projectKey: String { "project." + key }
+    var liveID: String { status.obj("live").str("id") }
+    var liveName: String { status.obj("live").str("name") }
+    var liveBranches: [LiveBranch] { status.obj("live").array("branches").map(LiveBranch.init) }
+    var switchPending: Bool { status.flag("switchPending") }
+    var canEdit: Bool { !checkoutBlocked && !switchingBranch && active?.isSource == true }
+    private var draftKey: String { liveID.isEmpty ? projectKey : projectKey + ".branch." + liveID }
+    private var journalFolder: URL?
     var sync: JSON { status.obj("sync") }
     var accessEnded: Bool {
         let reason = sync.array("links").first?.str("note") ?? ""
@@ -139,6 +165,9 @@ final class Project: ObservableObject {
     var shared: Bool { !sync.str("mode").isEmpty && sync.str("mode") != "local" }
     var online: Bool { sync.flag("online") }
     var paused: Bool { sync.flag("paused") }
+    var pendingUploads: Int { sync.int("pending") }
+    var uploadCount: String { pendingUploads > 1000 ? "1,000+" : String(pendingUploads) }
+    var checkoutBlocked: Bool { status.flag("checkoutBlocked") }
     var syncError: String {
         if !journalIssue.isEmpty { return journalIssue }
         if !isConnected {
@@ -151,17 +180,25 @@ final class Project: ObservableObject {
         return status.str("error")
     }
     var warnings: [String] { status["warnings"] as? [String] ?? [] }
-    var synced: Bool { !dirty && syncError.isEmpty && isConnected && online && sync.flag("synced") }
+    var reviews: [FileRevision] { status.array("reviews").map(FileRevision.init) }
+    var synced: Bool {
+        reviews.isEmpty && !dirty && syncError.isEmpty && isConnected && online && sync.flag("synced")
+    }
     var dirty: Bool { unsent > 0 || status.str("disk") == "writing" }
     var saveLabel: String {
         if !journalIssue.isEmpty { return "Check local edits" }
+        if switchingBranch { return "Switching branch…" }
+        if switchPending { return "Finish branch switch" }
+        if checkoutBlocked { return "Waiting for Git" }
         if !syncError.isEmpty { return isConnected ? "Folder sync issue" : "Reconnecting…" }
         if !isConnected { return "Connecting…" }
+        if !reviews.isEmpty { return "Review external save" }
         if dirty { return "Saving…" }
         if !shared { return "Saved on Mac" }
-        if paused { return "Sync paused" }
+        if paused { return pendingUploads > 0 ? "Paused · \(uploadCount) pending" : "Sync paused" }
         if accessEnded { return "Access ended · saved locally" }
-        if !online { return "Offline · saved" }
+        if !online { return pendingUploads > 0 ? "Offline · \(uploadCount) pending" : "Offline · saved" }
+        if pendingUploads > 0 { return "Syncing \(uploadCount)…" }
         return synced ? "Up to date" : "Syncing…"
     }
     func file(_ id: String) -> ProjectFile? { files.first { $0.id == id } }
@@ -195,6 +232,7 @@ final class Project: ObservableObject {
             guard let self else { return }
             if self.peers.contains(where: { Date().timeIntervalSince($0.seen) > 12 }) {
                 self.peers.removeAll { Date().timeIntervalSince($0.seen) > 12 }
+                self.resumePreviewIfReady()
                 self.redrawPeers()
             }
             self.announce()
@@ -215,7 +253,7 @@ final class Project: ObservableObject {
         gitRefresh?.cancel()
         deferredWork?.cancel()
         histories.values.forEach { $0.removeAllActions() }
-        if let f = active { defaults.set(f.path, forKey: projectKey + ".active") }
+        if let f = active { defaults.set(f.path, forKey: draftKey + ".active") }
         let pending = DispatchGroup()
         pending.enter()
         typesetter.close { pending.leave() }
@@ -248,14 +286,29 @@ final class Project: ObservableObject {
         do {
             switch msg.str("type") {
             case "hello":
+                let newStatus = msg.obj("status")
+                let destination = newStatus.obj("live").str("id")
+                if destination != liveID {
+                    // A snapshot from a different branch must never be merged
+                    // into the replica currently in memory.
+                    let fresh = Replica()
+                    _ = try fresh.receive(msg.str("data"))
+                    resetDraft(to: destination)
+                    replica = fresh
+                    status = newStatus
+                    vimMarks = VimMarks(defaults: defaults, projectKey: draftKey)
+                } else {
+                    _ = try replica.receive(msg.str("data"))
+                    status = newStatus
+                }
+                switchingBranch = false
                 isConnected = true
                 syncIssue = ""
-                let home = URL(fileURLWithPath: msg.str("state"))
-                state = home
-                status = msg.obj("status")
-                _ = try replica.receive(msg.str("data"))
+                let draftHome = URL(fileURLWithPath: msg.str("state"))
+                state = msg.str("projectState").isEmpty ? draftHome : URL(fileURLWithPath: msg.str("projectState"))
+                journalFolder = draftHome.appendingPathComponent("Outbox", isDirectory: true)
                 do {
-                    try replayLocal(home)
+                    if let journalFolder { try replayLocal(journalFolder) }
                     journalIssue = ""
                 } catch {
                     journalIssue =
@@ -265,6 +318,7 @@ final class Project: ObservableObject {
                 }
                 try refresh()
                 ready = true
+                editor?.isEditable = canEdit
                 if let access = pendingAccess {
                     joinInProgress = true
                     sharing(access.request) { [weak self] _ in
@@ -282,12 +336,19 @@ final class Project: ObservableObject {
                 }
                 announce()
             case "status":
+                guard msg.obj("live").str("id") == liveID else { return }
                 let old = status
                 status = msg
                 if old.str("rules") != msg.str("rules") { try refresh() }
+                if old.flag("checkoutBlocked") != checkoutBlocked {
+                    editor?.isEditable = canEdit
+                    git.refresh()
+                }
                 if journalIssue.isEmpty && !old.str("error").isEmpty && msg.str("error").isEmpty && !outbox.isEmpty
                 {
-                    for (token, data) in outbox { deliver(data, token: token) }
+                    for token in pendingOrder {
+                        if let data = outbox[token] { deliver(data, token: token) }
+                    }
                 }
                 if msg.str("disk") == "saved", old.str("disk") != "saved" || old.int("seq") != msg.int("seq") {
                     if result?.waitingForAsset == true { queueBuild() }
@@ -301,6 +362,7 @@ final class Project: ObservableObject {
                 }
                 if !sync.flag("online") && old.obj("sync").flag("online") {
                     peers = []
+                    resumePreviewIfReady()
                     redrawPeers()
                 }
             case "presence": updatePeer(msg.obj("value"))
@@ -339,8 +401,7 @@ final class Project: ObservableObject {
         for e in events { if try replica.receive(e.str("data")) { changed = true } }
         if changed { try refresh(selection: replica.resolve(activeID, anchor), incoming: true) }
     }
-    private func replayLocal(_ home: URL) throws {
-        let dir = home.appendingPathComponent("Outbox", isDirectory: true)
+    private func replayLocal(_ dir: URL) throws {
         try FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let files = try FileManager.default
@@ -371,37 +432,44 @@ final class Project: ObservableObject {
         let pending = outbox.sorted {
             (dates[$0.key] ?? .distantFuture, $0.key) < (dates[$1.key] ?? .distantFuture, $1.key)
         }
+        pendingOrder = pending.map(\.key)
         for (_, delta) in pending { _ = try replica.receive(delta) }
         for (token, delta) in pending { deliver(delta, token: token) }
     }
     private func deliver(_ data: String, token: String) {
         guard service.connected else { return }
+        let scope = liveID
         service.send(["op": "change", "data": data, "token": token]) { [weak self] response in
-            guard let self else { return }
+            guard let self, self.liveID == scope else { return }
             switch response {
             case .success(let value):
                 guard value.str("token") == token else { return }
                 self.outbox[token] = nil
+                self.pendingOrder.removeAll { $0 == token }
                 self.unsent = self.outbox.count
-                if let folder = self.state {
+                if let folder = self.journalFolder {
                     try? FileManager.default.removeItem(
-                        at: folder.appendingPathComponent("Outbox/" + token + ".pending"))
+                        at: folder.appendingPathComponent(token + ".pending"))
                 }
-            case .failure(let e): if self.service.connected { self.error(e) }
+            case .failure(let e): if self.service.connected && !self.checkoutBlocked { self.error(e) }
             }
         }
     }
     @discardableResult private func change(_ request: JSON) throws -> String {
+        if switchingBranch { throw CosetError("Wait for the branch switch to finish.") }
+        if checkoutBlocked { throw CosetError(status.str("error")) }
+        try replica.setWriter(sync.str("username"))
         let result = try replica.call(request)
         let token = result.str("token")
         let delta = result.str("data")
         if !delta.isEmpty {
+            if outbox[token] == nil { pendingOrder.append(token) }
             outbox[token] = delta
             unsent = outbox.count
-            if let state {
+            if let journalFolder {
                 do {
                     try Data(delta.utf8)
-                        .write(to: state.appendingPathComponent("Outbox/" + token + ".pending"), options: .atomic)
+                        .write(to: journalFolder.appendingPathComponent(token + ".pending"), options: .atomic)
                 } catch { issue = "Cannot write the recovery journal. " + error.localizedDescription }
             }
             deliver(delta, token: token)
@@ -427,14 +495,14 @@ final class Project: ObservableObject {
         openIDs.removeAll { !available.contains($0) }
         histories = histories.filter { available.contains($0.key) }
         if file(masterID) == nil {
-            let saved = defaults.string(forKey: projectKey + ".master") ?? ""
+            let saved = defaults.string(forKey: draftKey + ".master") ?? ""
             let candidate =
                 byPath(saved) ?? byPath("main.tex")
                 ?? files.first { $0.isTeX && sources[$0.id]?.contains("\\documentclass") == true }
             masterID = candidate?.id ?? files.first(where: \.isTeX)?.id ?? ""
         }
         if file(activeID) == nil {
-            let target = desiredPath ?? defaults.string(forKey: projectKey + ".active") ?? ""
+            let target = desiredPath ?? defaults.string(forKey: draftKey + ".active") ?? ""
             let chosen = byPath(target) ?? master ?? files.first
             if let chosen {
                 select(chosen.id)
@@ -460,7 +528,7 @@ final class Project: ObservableObject {
                 "text": replacement,
             ])
             sources[current.id] = fullText
-            queueBuild()
+            queueBuild(removingPassage: range.length >= 32 && replacement.isEmpty)
             scheduleIndex()
             redrawPeers()
         } catch {
@@ -494,7 +562,7 @@ final class Project: ObservableObject {
         try validateName(path, source: file(id)?.isSource ?? true)
         try change(["op": "rename", "id": id, "path": path])
         try refresh()
-        if id == masterID { defaults.set(path, forKey: projectKey + ".master") }
+        if id == masterID { defaults.set(path, forKey: draftKey + ".master") }
     }
     func validateName(_ p: String, source: Bool = true) throws {
         _ = try replica.call(["op": "checkPath", "path": p, "asset": !source, "rules": status.str("rules")])
@@ -520,7 +588,7 @@ final class Project: ObservableObject {
             redrawPeers()
             updateIndex()
         }
-        defaults.set(f.path, forKey: projectKey + ".active")
+        defaults.set(f.path, forKey: draftKey + ".active")
         announce()
     }
     func closeTab(_ id: String) {
@@ -535,7 +603,7 @@ final class Project: ObservableObject {
     func setMaster(_ file: ProjectFile) {
         guard file.isTeX else { return }
         masterID = file.id
-        defaults.set(file.path, forKey: projectKey + ".master")
+        defaults.set(file.path, forKey: draftKey + ".master")
         lastPDF = nil
         verifiedPDF = nil
         result = nil
@@ -555,9 +623,43 @@ final class Project: ObservableObject {
     }
     func showRecovery() {
         guard let state else { return }
-        let folder = state.appendingPathComponent("Recovered")
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(folder)
+        do {
+            NSWorkspace.shared.open(try FileHistory.recoveryFolder(state))
+        } catch { self.error(error) }
+    }
+    func showHistory(_ id: String, revision: Int? = nil) {
+        guard sheet == nil, isConnected else { return }
+        let draft = reviews.first { $0.fileID == id }
+        guard let path = file(id).flatMap({ $0.isSource ? $0.path : nil }) ?? draft?.path else {
+            notify("Select a source file to view its history.")
+            return
+        }
+        guard prepareHistory() else { return }
+        let browser = FileHistory(project: self, file: id, path: path, revision: revision)
+        historyBrowser = browser
+        sheet = .history
+        browser.load()
+    }
+    func showProjectHistory() {
+        guard sheet == nil, isConnected, prepareHistory() else { return }
+        let browser = ProjectTimeline(project: self)
+        timeline = browser
+        sheet = .projectHistory
+        browser.load()
+    }
+    private func prepareHistory() -> Bool {
+        editor?.vim.flushMapping()
+        flushDeferred()
+        // Local typing updates the text cache immediately. Refresh the list's
+        // revision markers before comparing one against the agent's stamp.
+        do {
+            let latest = try replica.entries(rules: status.str("rules"))
+            if latest != files { files = latest }
+        } catch {
+            self.error(error)
+            return false
+        }
+        return true
     }
     func saveNow(_ completion: (() -> Void)? = nil) {
         editor?.vim.flushMapping()
@@ -593,6 +695,134 @@ final class Project: ObservableObject {
 }
 
 extension Project {
+    func showLiveBranches() {
+        guard sheet == nil, !switchingBranch, ready else { return }
+        git.refresh()
+        sheet = .branches
+    }
+
+    func createBranch(_ name: String) {
+        changeBranch(["op": "createBranch", "name": name.trimmingCharacters(in: .whitespacesAndNewlines)])
+    }
+
+    func switchBranch(to id: String) {
+        guard liveID != id else { return }
+        changeBranch(["op": "switchBranch", "to": id])
+    }
+
+    func retryBranch() {
+        guard switchPending else { return }
+        changeBranch(["op": "retryBranch"])
+    }
+
+    private func changeBranch(_ request: JSON) {
+        guard !closed, !switchingBranch, ready else { return }
+        guard !joinInProgress, isConnected, !git.busy, !exporting, editor?.hasMarkedText() != true else {
+            issue = "Finish editing and wait for any active Git operation or export to complete."
+            return
+        }
+        guard journalIssue.isEmpty, !checkoutBlocked || request.str("op") == "retryBranch" else {
+            issue = syncError
+            return
+        }
+        editor?.vim.reset()
+        flushDeferred()
+        switchingBranch = true
+        editor?.isEditable = false
+        issue = ""
+        func finish(_ response: Result<JSON, Error>) {
+            guard !closed else { return }
+            switch response {
+            case .success(let snapshot):
+                receive(snapshot)
+                guard !switchingBranch else { return }
+                git.didSwitchBranch()
+                if sheet == .branches { sheet = nil }
+                notify("On \(liveName)")
+                window?.makeFirstResponder(editor)
+            case .failure(let problem):
+                // If the pipe broke after Git moved, the next hello tells us
+                // which branch won. Keep editing paused until then.
+                switchingBranch = !service.connected
+                editor?.isEditable = canEdit
+                if service.connected { error(problem) }
+                announce()
+            }
+        }
+        if request.str("op") == "retryBranch" {
+            service.send(request, finish)
+            return
+        }
+        // A flush also orders all edit acknowledgements before the switch.
+        // Remote uploads may continue after we leave a draft.
+        service.send(["op": "flush"]) { [weak self] result in
+            guard let self, !self.closed else { return }
+            if case .failure(let problem) = result { return finish(.failure(problem)) }
+            guard self.outbox.isEmpty else {
+                return finish(.failure(CosetError("Wait for the local service to save your edits.")))
+            }
+            self.service.send(["op": "presence", "value": ["session": self.session, "leave": true] as JSON])
+            self.service.send(request, finish)
+        }
+    }
+
+    private func resetDraft(to id: String) {
+        let nextKey = id.isEmpty ? projectKey : projectKey + ".branch." + id
+        if ready {
+            if let editor, !activeID.isEmpty {
+                savedPositions[activeID] = editor.selectedRange()
+                savedMarks[activeID] = replica.anchor(activeID, editor.selectedRange())
+                scrollPositions[activeID] = editor.visibleRect.origin
+            }
+            draftViews[liveID] = DraftView(
+                openIDs: openIDs, marks: savedMarks, positions: savedPositions, scroll: scrollPositions)
+            desiredPath = defaults.string(forKey: nextKey + ".active") ?? active?.path
+            if defaults.string(forKey: nextKey + ".master") == nil, let master {
+                defaults.set(master.path, forKey: nextKey + ".master")
+            }
+        }
+        ready = false
+        deferredWork?.cancel()
+        deferredWork = nil
+        deferred.removeAll()
+        foldersChanged?.cancel()
+        gitRefresh?.cancel()
+        cancelBuildTimer()
+        buildSerial += 1
+        latestApplied = buildSerial
+        building = false
+        assetRetries = 0
+        typesetter.close {}
+        typesetter = Typesetter()
+        result = nil
+        lastPDF = nil
+        verifiedPDF = nil
+        page = 1
+        pageCount = 0
+        assetRevision += 1
+        editor?.authorRuler?.synchronize(visible: false)
+        editor?.display(id: "", text: "", selection: nil)
+        histories.values.forEach { $0.removeAllActions() }
+        histories.removeAll()
+        undoPositions = UndoPositions()
+        peers = []
+        outbox.removeAll()
+        pendingOrder.removeAll()
+        unsent = 0
+        activeID = ""
+        masterID = ""
+        targetID = ""
+        files = []
+        sources = [:]
+        let prior = draftViews[id]
+        openIDs = prior?.openIDs ?? []
+        savedMarks = prior?.marks ?? [:]
+        savedPositions = prior?.positions ?? [:]
+        scrollPositions = prior?.scroll ?? [:]
+    }
+}
+
+extension Project {
     // MARK: Transient, session-scoped presence
     func cursorChanged(_ range: NSRange) {
         let text = activeText as NSString
@@ -611,11 +841,12 @@ extension Project {
         }
     }
     func announce() {
-        guard !closed, ready, service.connected, let f = active else { return }
+        guard !closed, ready, !switchingBranch, service.connected, let f = active else { return }
         presenceCounter += 1
         var info: JSON = [
             "file": f.id, "name": String(displayName.prefix(50)), "session": session, "seq": presenceCounter,
         ]
+        if editor?.vim.awaitingReplacement == true { info["replacing"] = true }
         if f.isSource, let mark = replica.anchor(f.id, editor?.selectedRange() ?? NSRange(location: 0, length: 0)) {
             info["a"] = mark.a
             info["b"] = mark.b
@@ -627,22 +858,23 @@ extension Project {
         guard !key.isEmpty, key != session else { return }
         if v.flag("leave") {
             peers.removeAll { $0.id == key }
+            resumePreviewIfReady()
             redrawPeers()
             return
         }
         let seq = v.int("seq")
         if peers.contains(where: { $0.id == key && $0.seq >= seq }) { return }
-        let index = Int(key.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 } % 6)
         let label = String(v.str("name").filter { !$0.isNewline }.prefix(50))
         let peer = Peer(
             id: key, name: label.isEmpty ? "Coauthor" : label, file: v.str("file"), mark: AnchorPair(v), seq: seq,
-            seen: Date(), colorIndex: index)
+            seen: Date(), replacing: v.flag("replacing"))
         if let n = peers.firstIndex(where: { $0.id == key }) {
             peers[n] = peer
         } else {
             peers.append(peer)
             announce()
         }
+        resumePreviewIfReady()
         redrawPeers()
     }
     func redrawPeers() {
@@ -668,9 +900,26 @@ extension Project {
     private func cancelBuildTimer() {
         typesetWork?.cancel()
         typesetWork = nil
+        heldPreview = nil
         buildTiming = BuildTiming()
     }
-    func queueBuild(incoming: Bool = false) {
+    func replacementChanged() {
+        // The presence hint is transient, just like a cursor. A client that
+        // misses it still receives every source change in the usual order.
+        announce()
+        resumePreviewIfReady()
+    }
+    private func shouldHoldPreview(incoming: Bool) -> Bool {
+        lastPDF != nil && (editor?.vim.awaitingReplacement == true || (incoming && peers.contains { $0.replacing }))
+    }
+    private func resumePreviewIfReady() {
+        guard let heldPreview else { return }
+        let incoming = heldPreview == .incoming
+        guard !shouldHoldPreview(incoming: incoming) else { return }
+        cancelBuildTimer()
+        queueBuild(incoming: incoming)
+    }
+    func queueBuild(incoming: Bool = false, removingPassage: Bool = false) {
         guard master != nil else {
             cancelBuildTimer()
             lastPDF = nil
@@ -683,13 +932,35 @@ extension Project {
             buildSerial += 1
             return
         }
-        guard let delay = buildTiming.delay(remote: incoming && lastPDF != nil) else { return }
+        if shouldHoldPreview(incoming: incoming) {
+            guard heldPreview == nil else { return }
+            cancelBuildTimer()
+            heldPreview = incoming ? .incoming : .local
+            // A lost cursor update must not leave the reader waiting for a
+            // coauthor indefinitely. Local change commands end explicitly.
+            if incoming {
+                let limit = DispatchWorkItem { [weak self] in self?.build() }
+                typesetWork = limit
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: limit)
+            }
+            return
+        }
+        if heldPreview != nil { cancelBuildTimer() }
+        guard let delay = buildTiming.delay(remote: incoming && lastPDF != nil, removingPassage: removingPassage)
+        else { return }
         if delay <= 0 {
             build()
             return
         }
         typesetWork?.cancel()
-        let op = DispatchWorkItem { [weak self] in self?.build() }
+        let op = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.shouldHoldPreview(incoming: incoming) {
+                self.queueBuild(incoming: incoming)
+            } else {
+                self.build()
+            }
+        }
         typesetWork = op
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: op)
     }

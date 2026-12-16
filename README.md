@@ -43,14 +43,65 @@ Hover over a `\begin{proof}` or `\end{proof}` command to highlight its partner. 
 
 Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Escape** to return to Normal mode. Use `%` to jump between matching commands, `ma` to mark a position and `ysiw)` to surround a word. Add personal configuration files in **Settings → Configure Vim**. See [Vim mode](docs/Vim.md) for smooth scrolling, marks, surround commands and an example vimrc.
 
-**Example Paper** opens a short chapter on cosets and index. In the live preview, Coset keeps the current page visible while rendering its replacement and batches rapid changes from coauthors.
+**Example Paper** opens a short chapter on cosets and index. In the live preview, Coset keeps the current page visible while rendering its replacement and batches rapid changes from coauthors. Vim’s change operator keeps the last PDF visible while it waits for replacement text. The source still syncs immediately.
+
+## Project History
+
+Upgrading from 0.4? Choose **Coset → Check for Updates** and reopen the same project folder. Writers can update independently. Use 0.5 or later on each Mac that needs live branches or line authors.
+
+Choose **File → Project History** (⇧⌘H) or click the clock beside **Project**. A shared project shows changes in the order the server received them. You can browse downloaded versions offline. A local folder uses its own history.
+
+- **Name Version** marks the selected draft or the current project. **Named** filters the list to those milestones. Everyone in the project can see a shared name after sync. Older clients carry the name, even if they can’t display it.
+- **Compare with** lets you compare the selected version with the current project or another version in the list. Choose **Show Older Versions** to load more. Pick a file to see its text, changes or figure preview. Names follow the file through renames.
+- To undo part of a save from another editor, select **External save → Before This Save**. Check just the passage you want, preview **Result** and choose **Restore Selection**. Leave later contributions unchecked. You can restore only against the current project.
+- **Restore File** replaces one file’s contents, keeping its current path. A deleted file can return if its old path is free. Every restore becomes a new edit. The service checks that the file still matches what you reviewed.
+- **Save Folder Copy** creates a private folder of the included sources and assets in **Recovered Files**. **Show in Finder** reveals the copy. This leaves the working folder and all coauthors’ copies unchanged.
+
+### Find who wrote a passage
+
+Choose **View → Show Line Authors** (⌃⌘A) or click the person icon beside the clock above the source. The margin shows who contributed the words still on each line. Click a name or its colored bar to open that edit in File History. You can also press **⌃⌘I** to inspect the line at the caret. A **+1** means another writer contributed too. Choose whose edit to inspect. **All Versions** returns to the newest changes.
+
+The margin follows surviving characters. Adding a line above a paragraph leaves the paragraph’s credit intact. For a deletion, check **File → Show History** to see who removed the text. An external save, paste or restore credits the account making that edit.
+
+Each writer needs an updated app to record their username on new changes. **@username** comes from the writing app and travels inside the encrypted project, including when you work offline. For older edits, a label such as **Session 9ec2ad** groups work from the same editing session. One person can have several sessions. Coset leaves missing identities unknown.
+
+When server receipts are available, **via @username** identifies a separate uploader, for example someone who recovered a backup. Project History timestamps show when the change reached the server. Older servers can lack these receipt details.
+
+### File History on this Mac
+
+- Open a source file and choose **File → Show History** or click the clock above the editor. The list follows the file through renames. A revision records a change to the file. One editor command can produce several revisions. Times indicate when this Mac recorded a change. Older entries can have only a revision number.
+- **Group edits** shows related edits together. Click the triangle beside a group to inspect the individual steps, or turn grouping off for the whole list. **No net change** means that the file ended with exactly the same text it started with. The intermediate drafts are still available. That label tells you nothing about which command caused the edits.
+- **Previous revision** shows what changed in that revision, or in the selected group. Red lines were removed, green lines were added. **Before** and **After** open the corresponding source at the change. Two adjacent file revisions can have gaps in their numbers when other files also changed.
+- **Current file** compares the current text with the selected revision. Red lines would be removed and green lines added if you restored all the changes. A large later edit can appear in many earlier comparisons. **Save Private Copy** puts the selected text in **Settings → Show Recovered Files** outside the project.
+- To bring back a missing proof, choose a revision that contains it, switch to **Current file**, check its insertion and leave any unrelated changes unchecked. Choose **Result** to read the file with just the checked changes. **Restore Selection** creates a new edit. Coauthors receive it through ordinary sync. If the file changes during review, choose **Compare Again** and select against the latest text.
+- An external save that looks like an older copy overwriting recent incoming work can trigger **Review external save**. Coset keeps both copies on this Mac and puts the current text back on disk. Choose **Compare Changes**, then **Apply Selection** or **Keep Current**. The private copy remains available either way. Reload the file in the other editor before continuing.
+
+Ordinary external edits still sync automatically. **Compare or reload when another editor warns of changes.** Some stale saves look like intentional edits, and 0.4 clients lack this check. File History covers existing, included source files. For a deleted file, try Project History. For a binary conflict, look in Recovered Files. Keep independent backups.
+
+The status bar shows pending uploads while paused or offline. **People** shows the last upload confirmation when available. A receipt means the server accepted the data. A coauthor may still be offline.
 
 ## Working with files
 
 - Use a separate folder per writer. Before opening it, put local exclusions in `.cosetignore` using Git-style patterns. The [file policy](engine/src/paths.rs) includes several source formats in addition to TeX, plus images, PDFs and fonts. Dotfiles, `.git` and common build directories are excluded. Excluding a file later cannot remove past versions from the history.
 - The import limits are 4 MiB per UTF-8 source and 24 MiB per asset. Avoid another file sync service on the same folder. See **Settings → Show Recovered Files** for local recovery copies.
 - Command-click source or PDF to jump between them. The preview reuses temporary output, checks compatible preamble caches against ordinary builds, and keeps the last successful PDF during errors. Export builds a clean copy. This version supports pdfLaTeX and classic BibTeX. Shell escape is disabled.
-- Use the branch button to review changes, select files to commit, push or fast-forward a clean working tree. Git needs the system Git tools. Configure remotes and credentials separately. Keep the same branch checked out during collaboration. Git history and credentials stay outside the live session.
+
+### Live branches
+
+Choose **File → Live Branches** or click the branch name beside the project title. **New Branch** starts from the current live files, including uncommitted changes. Everyone in the project can see the new branch. Creating or switching branches moves only your folder. To work together on the same draft, both writers choose the same branch.
+
+- **With local Git**, make an initial commit on your original branch. Switching to `proof` in Coset checks out the corresponding local Git branch, creating it from your current commit if needed. Coset then writes the latest downloaded live version of `proof` over that checkout. Returning to `main` uses your original Git branch, even if it has another name. Newer live work appears as ordinary uncommitted changes. There is no automatic commit, stash, push or merge.
+- **Without Git**, choose a live branch in the same menu. Its files appear in the same folder. A coauthor can use Git on their Mac independently.
+- **While offline**, you can work on downloaded branches. Pending edits upload to their original branches once reconnected. Cursors, history and line authors follow the selected draft. Switch back to `main` before using an older Coset with this folder. A coauthor running 0.4 in a separate folder can keep editing `main`.
+- **Before switching**, finish a merge or other Git operation, commit or unstage staged changes, and review any held saves. Save external buffers first and reload them after switching. Coset checks for stale external text, but an ordinary file does not record where an edit began.
+- **Switching in Terminal** pauses Coset until you restore the pinned Git branch. Switching inside Coset coordinates the checkout with live sync. Automatic merging between live branches is outside this preview.
+
+### Git and the working folder
+
+Open **View → Source Control** to review changes, commit selected files, push or fast-forward a clean working tree. When files are staged, the commit uses the staged contents. Commits, Git branch references, credentials and remotes stay on your Mac unless you explicitly use Git to share them. Git needs the system Git tools. Configure remotes and credentials separately.
+
+- **Pull, merge, revert or reset on the tracked Git branch** and the changes to supported working files can sync to every writer on that live branch. Save a named version first. Avoid unresolved conflict markers in a shared folder.
+- **Experiment privately** in a separate worktree or clone outside the shared folder. Bring back only the changes you want to share. For a project inside a larger repository, use Git from that repository’s root.
 
 ## Build and test
 
@@ -61,13 +112,13 @@ scripts/build.sh
 open .build/Local/Coset.app
 ```
 
-For a separate universal trial build, run `scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
+For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.5.0 COSET_NIGHTLY_BUILD=9 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
 
 The local build uses the host architecture and disables the production update feed. The build downloads the pinned Sparkle framework and checks its SHA-256 digest. Cargo dependencies are locked. The Swift build was tested with Swift 6.3 in Swift 5 language mode.
 
 Run the full checks with `scripts/check.sh`. They cover the Rust engine, closed account service, native UI, offline replay, Git and automatic updates.
 
-The integration tests use temporary projects and loopback networking. Native PDF checks need MacTeX. The updater test uses a disposable app and test signing key. See the [release procedure](docs/Architecture.md#mac-releases) for universal distribution.
+The integration tests use temporary projects and loopback networking. Native PDF checks need MacTeX. Install GnuPG to include the [encrypted server recovery drill](docs/Recovery.md). Set `COSET_TEST_OLD_HELPER` to an absolute path to a 0.4 helper built with `--features loopback-tests` to include mixed-version tests. The updater test uses a disposable app and test signing key. See the [release procedure](docs/Architecture.md#mac-releases) for universal distribution.
 
 ## Updates
 

@@ -83,11 +83,20 @@ final class VimScroll: NSObject {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
-        guard link === display, let goal = destination, let view else {
+        guard link === display else { return }
+        render(at: min(1, max(0, (CACurrentMediaTime() - began) / duration)))
+    }
+
+    #if COSET_QA
+        /// AppKit suspends CADisplayLink for occluded test windows.
+        func sampleOccludedFrame() { render(at: 0.35) }
+    #endif
+
+    private func render(at t: Double) {
+        guard let goal = destination, let view else {
             stop()
             return
         }
-        let t = min(1, max(0, (CACurrentMediaTime() - began) / duration))
         if t >= 1 {
             stop(finish: true)
             return

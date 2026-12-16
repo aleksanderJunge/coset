@@ -306,9 +306,22 @@ def plugin(tmp,db,port,server,access):
     changed=host.request("rename",id=shared,seq=restored["seq"],path="notes/draft.md")
     host.request("flush")
     assert (a/"notes/draft.md").read_text()==target
+    page=host.request("history",id=shared,expanded=True)
+    history=page["revisions"]
+    assert 0 < len(history) <= 80 and page["more"]
+    while page["more"]:
+        page=host.request("history",id=shared,expanded=True,before=history[-1]["first"])
+        history.extend(page["revisions"])
+    assert len(history)==count+4 and len({v["seq"] for v in history})==len(history)
+    assert history[0]["path"]=="notes/draft.md" and history[-1]["path"]=="draft.md"
+    prior=host.request("revision",id=shared,revision=history[-1]["seq"])
+    assert prior["text"]=="A 🌐 study."
+    assert host.request("text",id=shared)["text"]==target
+    print("ok  History across a checkpoint, pagination, a rename and remote replay",flush=True)
     host.request("delete",id=shared,seq=changed["seq"])
     host.request("flush")
     assert not (a/"notes/draft.md").exists()
+    denied(host,"revision",id=shared,revision=history[-1]["seq"])
     host.close()
     stop(server)
     print("ok  Server rejoin, no duplicated edits after reconnect, rename and delete",flush=True)

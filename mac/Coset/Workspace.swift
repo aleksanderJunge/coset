@@ -9,6 +9,24 @@ struct Workspace: View {
         VStack(spacing: 0) {
             Header(p: p, git: p.git)
             UpdateNotice()
+            if p.checkoutBlocked {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.triangle.branch").foregroundStyle(Paint.orange)
+                    Text(p.status.str("error")).fontWeight(.medium).lineLimit(2)
+                    Spacer()
+                    Text("Read only").foregroundStyle(Paint.faint)
+                    if p.switchPending {
+                        Button("Finish Switch") { p.retryBranch() }.buttonStyle(OutlineButton()).disabled(p.switchingBranch)
+                    } else {
+                        Button("Check Again") { p.service.send(["op": "flush"]) { _ in } }.buttonStyle(OutlineButton())
+                    }
+                }
+                .font(.system(size: 12.5)).padding(.horizontal, 16).padding(.vertical, 7)
+                .background(Paint.orange.opacity(0.08))
+                Rule()
+            } else if let draft = p.reviews.first {
+                ReviewNotice(p: p, draft: draft)
+            }
             GeometryReader { geo in
                 let visible = p.sidebar
                 let sw = visible ? min(sidebarWidth, max(170, geo.size.width * 0.28)) : 0
@@ -79,6 +97,15 @@ struct SourcePane: View {
                     .onChange(of: p.activeID) { _, f in reader.scrollTo(f) }
                 }
                 Spacer(minLength: 0)
+                ToolButton(
+                    "person.text.rectangle", p.showLineAuthors ? "Hide line authors  ⌃⌘A" : "Show line authors  ⌃⌘A",
+                    selected: p.showLineAuthors, small: true
+                ) { p.showLineAuthors.toggle() }
+                .disabled(p.active?.isSource != true)
+                ToolButton("clock.arrow.circlepath", "Show file history", small: true) {
+                    p.showHistory(p.activeID)
+                }
+                .disabled(p.active?.isSource != true || !p.isConnected)
                 ToolButton("magnifyingglass", "Find in file  ⌘F", small: true) {
                     CosetApp.shared.find(p)
                 }
@@ -259,17 +286,23 @@ struct BottomBar: View {
     var body: some View {
         HStack(spacing: 11) {
             Button {
-                p.sheet = .share
+                if let draft = p.reviews.first { p.showHistory(draft.fileID) } else { p.sheet = .share }
             } label: {
                 HStack(spacing: 6) {
                     Image(
-                        systemName: !p.syncError.isEmpty || !p.warnings.isEmpty
+                        systemName: !p.syncError.isEmpty || !p.warnings.isEmpty || !p.reviews.isEmpty
                             ? "exclamationmark.triangle"
                             : (p.shared
-                                ? (p.paused ? "pause.circle" : p.online ? "checkmark.icloud" : "icloud.slash")
+                                ? (p.paused
+                                    ? "pause.circle"
+                                    : p.synced
+                                        ? "checkmark.icloud"
+                                        : p.online ? "arrow.triangle.2.circlepath" : "icloud.slash")
                                 : "checkmark.circle")
                     )
-                    .foregroundStyle(p.syncError.isEmpty && p.warnings.isEmpty ? Paint.accent : Paint.orange)
+                    .foregroundStyle(
+                        p.syncError.isEmpty && p.warnings.isEmpty && p.reviews.isEmpty ? Paint.accent : Paint.orange
+                    )
                     .font(.system(size: 12.5))
                     Text(p.saveLabel).lineLimit(1)
                 }

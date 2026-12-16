@@ -3,7 +3,7 @@
 //! The relay handles encrypted documents and keeps cursor traffic ephemeral.
 use crate::directory;
 use crate::store::PRESENCE;
-use crate::wire::{websocket_config, Control, Hello};
+use crate::wire::{websocket_config, Control, Hello, Receipt};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use coset_core::{encode, records::validate_packet};
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +29,8 @@ enum Notice {
         bytes: Bytes,
     },
 }
+type Frame = (i64, Vec<u8>, Option<Receipt>);
+
 #[derive(Clone)]
 pub struct Relay {
     db: Arc<Mutex<Connection>>,
@@ -103,6 +105,7 @@ impl Relay {
             params![room, &packet[1..33], packet],
         )?;
         if changed > 0 {
+            directory::record_receipt(&tx, &h.member.username)?;
             tx.execute(
                 "UPDATE projects SET updated=unixepoch() WHERE room=?",
                 [room],
@@ -114,7 +117,7 @@ impl Relay {
         }
         Ok(())
     }
-    fn next(&self, h: &Hello, after: i64) -> Result<Option<(i64, Vec<u8>)>> {
+    fn next(&self, h: &Hello, after: i64) -> Result<Option<Frame>> {
         let db = self.db.lock().unwrap();
         ensure!(
             directory::permitted(&db, &h.room, &h.member)?,
@@ -122,9 +125,16 @@ impl Relay {
         );
         Ok(db
             .query_row(
-                "SELECT seq,data FROM frames WHERE room=? AND seq>? ORDER BY seq LIMIT 1",
+                "SELECT f.seq,f.data,i.received,i.uploader FROM frames f LEFT JOIN frame_info i ON i.seq=f.seq
+                 WHERE f.room=? AND f.seq>? ORDER BY f.seq LIMIT 1",
                 params![h.room, after],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    let receipt = match r.get::<_,Option<i64>>(2)? {
+                        Some(received) => Some(Receipt { received, uploaded_by:r.get(3)? }),
+                        None => None,
+                    };
+                    Ok((r.get(0)?,r.get(1)?,receipt))
+                },
             )
             .optional()?)
     }
@@ -227,8 +237,12 @@ impl Relay {
         } else {
             0
         };
-        ws.send(control(Control::Welcome { epoch, through })?)
-            .await?;
+        ws.send(control(Control::Welcome {
+            epoch,
+            through,
+            timeline: h.timeline,
+        })?)
+        .await?;
         let origin = coset_core::uid();
         let mut pending = true;
         let mut heart = interval(Duration::from_secs(12));
@@ -257,9 +271,10 @@ impl Relay {
                     }
                 }
                 _=std::future::ready(()), if pending=>{
-                    if let Some((next,data))=self.next(&h,seq)?{
-                        let mut out=Vec::with_capacity(data.len()+8);
+                    if let Some((next,data,receipt))=self.next(&h,seq)?{
+                        let mut out=Vec::with_capacity(data.len()+41);
                         out.extend_from_slice(&next.to_be_bytes());
+                        if h.timeline { Receipt::write(receipt.as_ref(), &mut out); }
                         out.extend_from_slice(&data);
                         timeout(Duration::from_secs(35),ws.send(Message::Binary(out.into()))).await??;
                         seq=next;
@@ -322,6 +337,7 @@ mod tests {
         )?;
         Ok(Hello {
             version: 2,
+            timeline: true,
             room,
             epoch: String::new(),
             after: 0,
@@ -372,6 +388,39 @@ mod tests {
             )?,
             0
         );
+        Ok(())
+    }
+    #[test]
+    fn replay_by_a_different_member_preserves_first_receipt() -> Result<()> {
+        let relay = Relay::open(Path::new(":memory:"))?;
+        let mut h = fixture(&relay)?;
+        let packet = [1; 128];
+        relay.store(&h, &packet)?;
+        let (seq, _, first) = relay.next(&h, 0)?.unwrap();
+        let first = first.unwrap();
+        assert_eq!(first.uploaded_by, "ada");
+        assert!(first.received > 0);
+        h.member.username = "bruno".into();
+        let hash =
+            coset_core::digest(format!("folder:{}:bruno:{}", h.room, h.member.ticket).as_bytes());
+        {
+            let db = relay.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO accounts VALUES('bruno','bruno-hash','bruno-public-key',0)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO members VALUES(?,'bruno','opaque',?,0)",
+                params![h.room, hash],
+            )?;
+        }
+        relay.store(&h, &packet)?;
+        let (again, _, receipt) = relay.next(&h, 0)?.unwrap();
+        let receipt = receipt.unwrap();
+        assert_eq!(again, seq);
+        assert_eq!(receipt.received, first.received);
+        assert_eq!(receipt.uploaded_by, "ada");
+        assert!(relay.next(&h, seq)?.is_none());
         Ok(())
     }
     #[test]

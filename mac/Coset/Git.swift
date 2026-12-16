@@ -25,6 +25,7 @@ struct Revision: Identifiable, Hashable {
 }
 struct GitState {
     var repository = false
+    var nested = false
     var branch = ""
     var head = ""
     var tracking = ""
@@ -88,6 +89,16 @@ struct GitRunner {
     func inspect() throws -> GitState {
         var state = GitState()
         guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path) else {
+            // A commit from this directory could include files staged outside
+            // the paper. Keep the Git panel scoped to project-root checkouts.
+            var parent = folder.standardizedFileURL.deletingLastPathComponent()
+            while parent.path != "/" && !parent.path.isEmpty {
+                if FileManager.default.fileExists(atPath: parent.appendingPathComponent(".git").path) {
+                    state.nested = true
+                    break
+                }
+                parent.deleteLastPathComponent()
+            }
             return state
         }
         guard try run(["rev-parse", "--is-inside-work-tree"]) == "true" else { return state }
@@ -141,7 +152,7 @@ struct GitRunner {
     }
     func commit(_ message: String, files: [String], against base: GitState, identity: (String, String)?) throws {
         let current = try inspect()
-        guard current.head == base.head, current.branch == base.branch, !current.blocksCommit else {
+        guard current.repository, current.head == base.head, current.branch == base.branch, !current.blocksCommit else {
             throw CosetError("The branch or merge state changed. Refresh the review first.")
         }
         guard current.indexIdentity == base.indexIdentity else {
@@ -189,7 +200,16 @@ final class GitController: ObservableObject {
     @Published var info = ""
     private var diffToken = 0
     private var loading = false
+    private var reloadAfterSwitch = false
     init(folder: URL) { runner = GitRunner(folder: folder) }
+    func didSwitchBranch() {
+        diffToken += 1
+        diffText = ""
+        viewing = ""
+        info = ""
+        problem = ""
+        if loading { reloadAfterSwitch = true } else { refresh() }
+    }
     func refresh() {
         guard !loading, !busy else { return }
         loading = true
@@ -198,6 +218,11 @@ final class GitController: ObservableObject {
             let result = Result { try self.runner.inspect() }
             DispatchQueue.main.async {
                 self.loading = false
+                if self.reloadAfterSwitch {
+                    self.reloadAfterSwitch = false
+                    self.refresh()
+                    return
+                }
                 switch result {
                 case .success(let state): self.state = state
                 case .failure(let e): self.problem = e.localizedDescription

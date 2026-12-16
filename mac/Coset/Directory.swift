@@ -175,7 +175,9 @@ struct DirectoryClient {
     }
     func create(_ name: String, text: String? = nil) async throws -> (String, JSON) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let seed = try Replica().call(["op": "prepareProject", "text": text ?? Self.starter(name: name)])
+        let seed = try Replica().call([
+            "op": "prepareProject", "text": text ?? Self.starter(name: name), "username": account.username,
+        ])
         let room = seed.str("room")
         let key = try Data(web64: seed.str("key"), size: 32)
         let envelope = try account.seal(key, room: room, for: account.username, publicKey: account.publicKey)

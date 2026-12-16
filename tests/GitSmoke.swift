@@ -9,6 +9,10 @@ struct GitSmoke {
         defer { try? FileManager.default.removeItem(at: root) }
         let git = GitRunner(folder: project)
         try git.run(["init", "-b", "main"])
+        let chapter = project.appendingPathComponent("chapter")
+        try FileManager.default.createDirectory(at: chapter, withIntermediateDirectories: false)
+        let nested = try GitRunner(folder: chapter).inspect()
+        precondition(nested.nested && !nested.repository)
         let source = project.appendingPathComponent("main.tex")
         let path = "related text.md"
         let second = project.appendingPathComponent(path)

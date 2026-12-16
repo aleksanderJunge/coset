@@ -16,7 +16,16 @@ struct GitPane: View {
                     git.refresh()
                 }
             }
-            if !state.repository {
+            if !state.nested {
+                Button("Live Branches…") { project.showLiveBranches() }
+                    .buttonStyle(OutlineButton()).disabled(git.busy)
+            }
+            if state.nested {
+                Text("Inside a larger repository").fontWeight(.semibold)
+                Text("Use Git from the repository root. Coset watches its branch and shares changes only inside this project.")
+                    .font(.system(size: 12.5)).foregroundStyle(Paint.faint).lineSpacing(3)
+                Spacer()
+            } else if !state.repository {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Keep versions with Git").fontWeight(.semibold)
                     Text(
@@ -26,7 +35,10 @@ struct GitPane: View {
                     Button("Initialize Repository") {
                         git.execute("Repository initialized") { runner in try runner.run(["init", "-b", "main"]) }
                     }
-                    .buttonStyle(OutlineButton()).disabled(git.busy)
+                    .buttonStyle(OutlineButton()).disabled(git.busy || !project.liveID.isEmpty)
+                    if !project.liveID.isEmpty {
+                        Text("Switch to main to initialize Git.").font(.caption).foregroundStyle(Paint.faint)
+                    }
                 }
                 if !git.problem.isEmpty { Text(git.problem).foregroundStyle(Paint.alert) }
                 Spacer()
@@ -124,6 +136,7 @@ struct GitPane: View {
                 }
             }
         }
+        .disabled(project.checkoutBlocked || project.switchingBranch)
         .padding(13).onAppear { git.refresh() }
         .onChange(of: project.status.int("seq")) { _, _ in
             if project.status.str("disk") == "saved" { git.refresh() }
@@ -301,7 +314,7 @@ struct GitReview: View {
                     }
                     .buttonStyle(MainButton()).keyboardShortcut(.defaultAction)
                     .disabled(
-                        changed || git.busy || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        p.checkoutBlocked || changed || git.busy || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || selected.isEmpty || git.state.blocksCommit
                             || (needsIdentity && (author.isEmpty || email.isEmpty)))
                 }

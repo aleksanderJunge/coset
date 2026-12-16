@@ -4,7 +4,9 @@
 //! metadata plus a text object *or* a digest of a separately transferred asset.
 //! NSString and our CRDT use the same UTF-16 offsets.
 
+pub mod authorship;
 pub mod editor;
+pub mod history;
 pub mod paths;
 pub mod records;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -141,9 +143,12 @@ impl Replica {
         !self.doc.get_missing_deps(&[]).is_empty()
     }
     pub fn fork(&mut self) -> Self {
-        Self {
+        let mut branch = Self {
             doc: self.doc.fork(),
-        }
+        };
+        // A fork always has a new actor, including external saves and restores.
+        branch.set_writer(self.writer()).expect("validated writer");
+        branch
     }
     /// Edit exactly the version last written to an external tool. The return
     /// values describe its new disk base and the changes to import, respectively.
@@ -171,6 +176,7 @@ impl Replica {
                 branch.doc.isolate(&heads);
             }
             edit(&mut branch)?;
+            branch.mark_external();
             let version = branch.version();
             // save_after sees the whole graph, including concurrent edits hidden
             // by isolate. Exclude everything we already held before this import.
@@ -225,8 +231,25 @@ impl Replica {
         Ok(())
     }
     pub fn entries(&self) -> Result<Vec<File>> {
+        self.entries_for(None)
+    }
+    // Read a version with exactly the same conflict and path resolution as
+    // the live folder. Avoid mutating or isolating the writer for a read.
+    fn entries_for(&self, heads: Option<&[ChangeHash]>) -> Result<Vec<File>> {
+        let get = |obj: &ObjId, prop: &str| match heads {
+            Some(h) => self.doc.get_at(obj, prop, h),
+            None => self.doc.get(obj, prop),
+        };
+        let all = |obj: &ObjId, prop: &str| match heads {
+            Some(h) => self.doc.get_all_at(obj, prop, h),
+            None => self.doc.get_all(obj, prop),
+        };
         let mut files = vec![];
-        for id in self.doc.keys(ROOT) {
+        let ids = match heads {
+            Some(h) => self.doc.keys_at(ROOT, h),
+            None => self.doc.keys(ROOT),
+        };
+        for id in ids {
             ensure!(
                 id.len() == 22
                     && id
@@ -234,8 +257,8 @@ impl Replica {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
                 "Invalid file identifier"
             );
-            let obj = self.object(&id)?;
-            let live = self.doc.get_all(&obj, "live")?;
+            let obj = get(&ROOT, &id)?.context("Unknown file")?.1;
+            let live = all(&obj, "live")?;
             let mut versions = BTreeSet::new();
             for (value, _) in &live {
                 let s = value.to_str().context("Malformed live flag")?;
@@ -247,18 +270,13 @@ impl Replica {
             }
             let deleted = versions.contains("");
             let revision = versions.into_iter().collect::<Vec<_>>().join(".");
-            let path = self
-                .doc
-                .get(&obj, "path")?
+            let path = get(&obj, "path")?
                 .and_then(|(v, _)| v.to_str().map(str::to_owned))
                 .context("Missing file path")?;
             check_path(&path)?;
-            let blob = self
-                .doc
-                .get(&obj, "blob")?
-                .and_then(|(v, _)| v.to_str().map(str::to_owned));
+            let blob = get(&obj, "blob")?.and_then(|(v, _)| v.to_str().map(str::to_owned));
             let mut alternatives = BTreeSet::new();
-            for (v, _) in self.doc.get_all(&obj, "blob")? {
+            for (v, _) in all(&obj, "blob")? {
                 let b = v.to_str().context("Invalid asset")?;
                 ensure!(
                     b.len() == 64 && b.bytes().all(|x| x.is_ascii_hexdigit()),
@@ -269,11 +287,10 @@ impl Replica {
                 }
             }
             ensure!(
-                blob.is_some() ^ self.doc.get(&obj, "body")?.is_some(),
+                blob.is_some() ^ get(&obj, "body")?.is_some(),
                 "Invalid file body"
             );
-            let conflicted =
-                !alternatives.is_empty() || self.doc.get_all(&obj, "path")?.len() > 1 || deleted;
+            let conflicted = !alternatives.is_empty() || all(&obj, "path")?.len() > 1 || deleted;
             files.push(File {
                 id,
                 path,

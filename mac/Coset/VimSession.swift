@@ -18,6 +18,14 @@ final class VimSession {
     private var project: Project? { editor.project }
     private var buffer: VimText { VimText(text: editor.textStorage!.mutableString, starts: editor.starts) }
     private(set) var mode = VimMode.normal
+    // A Vim change first removes the target, then waits in Insert mode.
+    // Leave those edits and their undo group alone. Only the automatic PDF
+    // should wait for the first replacement text or the end of the command.
+    private(set) var awaitingReplacement = false {
+        didSet {
+            if oldValue != awaitingReplacement { project?.replacementChanged() }
+        }
+    }
     private var head = 0, anchor = 0
     private var desiredColumn: Int?
     private var pageColumn: CGFloat?
@@ -199,11 +207,13 @@ final class VimSession {
         group = history
     }
     private func finishGroup() {
+        awaitingReplacement = false
         guard let history = group else { return }
         group = nil
         if history.groupingLevel > 0 { history.endUndoGrouping() }
     }
     func didEdit(range: NSRange, replacement: String) {
+        if mode == .insert && !replacement.isEmpty { awaitingReplacement = false }
         guard mode == .insert, let prior = inserting?.insertion else { return }
         let length = (prior as NSString).length
         guard range.location >= insertOrigin, NSMaxRange(range) <= insertOrigin + length else {
@@ -215,7 +225,10 @@ final class VimSession {
     }
     private func insert(at location: Int, replacing range: NSRange? = nil, with value: String = "") {
         beginGroup()
-        if let range { replace(range, with: value, at: location) }
+        if let range {
+            awaitingReplacement = range.length > 0
+            replace(range, with: value, at: location)
+        }
         mode = .insert
         move(location)
         insertOrigin = head

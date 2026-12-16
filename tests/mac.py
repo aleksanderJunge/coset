@@ -9,7 +9,8 @@ root=Path(__file__).resolve().parents[1]
 bundle=root/".build/Checks/Coset.app/Contents"
 tool=bundle/"Helpers/coset"
 app=bundle/"MacOS/Coset"
-with tempfile.TemporaryDirectory(dir=root/".build",prefix="qa-service-") as directory:
+with tempfile.TemporaryDirectory(dir=root/".build",prefix="qa-service-") as directory, \
+        tempfile.TemporaryDirectory(prefix="coset-outside-git-") as guest:
     store=Path(directory)/"service.sqlite"
     service=sp.Popen([tool,"relay","--store",store,"--port","0"],stdout=sp.PIPE,text=True)
     try:
@@ -17,7 +18,7 @@ with tempfile.TemporaryDirectory(dir=root/".build",prefix="qa-service-") as dire
         if not port.isdecimal():
             raise RuntimeError("Run scripts/build.sh --tests first")
         key=b"".join(sp.check_output([tool,"issue-activation","--store",store]) for _ in range(2))
-        env=dict(os.environ,COSET_TEST_PORT=port)
+        env=dict(os.environ,COSET_TEST_PORT=port,COSET_QA_GUEST=guest)
         if "COSET_HOME" not in env:
             env["COSET_HOME"]=str(Path(directory)/"home")
         env.pop("COSET_TOOL",None)

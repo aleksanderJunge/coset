@@ -188,6 +188,8 @@ struct Header: View {
                 Button("Open Folder…") { CosetApp.shared.openProject() }
                 Button("Invitations") { CosetApp.shared.showProjects(.invitations) }
                 Divider()
+                Button("Project History…") { p.showProjectHistory() }
+                Button("Live Branches…") { p.showLiveBranches() }
                 Button("Show in Finder") { p.reveal() }
                 Button("Project Settings…") { p.sheet = .settings }
             } label: {
@@ -200,17 +202,19 @@ struct Header: View {
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Paint.ink)
             .frame(minWidth: 55, maxWidth: 260, alignment: .leading).help(p.root.path)
-            if git.state.repository {
+            if p.shared || git.state.repository || p.liveBranches.count > 1 {
                 Button {
-                    p.choosePane(.git)
+                    p.showLiveBranches()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.triangle.branch")
-                        Text(git.state.branch).lineLimit(1).truncationMode(.middle)
+                        Text(p.liveName).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
                     }
-                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Paint.faint)
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(p.liveID.isEmpty ? Paint.faint : Paint.accent)
                 }
-                .buttonStyle(HoverButton()).frame(maxWidth: 135, alignment: .leading).help("Source control")
+                .buttonStyle(HoverButton(selected: !p.liveID.isEmpty)).frame(maxWidth: 150, alignment: .leading)
+                .help("Switch live branches · \(p.liveName)").disabled(!p.ready || p.switchingBranch)
             }
             Spacer(minLength: 5)
             if !p.peers.isEmpty {

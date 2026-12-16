@@ -35,6 +35,12 @@ impl Drop for Sharing {
     }
 }
 impl Sharing {
+    pub fn username(&self) -> Option<&str> {
+        self.config
+            .as_ref()
+            .map(|settings| settings.member.username.as_str())
+    }
+
     pub fn new(sender: mpsc::Sender<Event>) -> Self {
         Self {
             config: None,
@@ -45,15 +51,20 @@ impl Sharing {
             sender,
         }
     }
-    pub fn summary(&self) -> Value {
+    pub fn summary(&self, db: &Store) -> Value {
         match &self.config {
             None => {
                 json!({"mode":"local","links":[],"online":false,"paused":false,"background":false})
             }
             Some(c) => {
-                json!({"mode":"project","room":c.key.room(),"username":c.member.username,"links":self.links,
+                let room = c.key.room();
+                let progress = crate::net::uploads(db, &room).ok();
+                let pending = progress.map(|(count, _)| count);
+                json!({"mode":"project","room":room,"username":c.member.username,"links":self.links,
+                "pending":pending, "lastUpload":progress.and_then(|(_,last)| last),
+                "historyThrough":db.shared_through().ok(),
                 "online":self.links.first().is_some_and(|l|l["online"]==true),
-                "synced":self.links.first().is_some_and(|l|l["synced"]==true),
+                "synced":pending==Some(0) && self.links.first().is_some_and(|l|l["synced"]==true),
                 "paused":c.paused,"background":c.background})
             }
         }
@@ -61,6 +72,9 @@ impl Sharing {
     pub async fn restore(&mut self, db: &Store, home: &Path) -> Result<()> {
         // Old peer settings can never reconnect. Keep original history intact.
         self.config = db.get(STATE)?;
+        if let Some(c) = &self.config {
+            db.enable_branches(&c.key)?;
+        }
         self.start(home).await;
         Ok(())
     }
@@ -120,6 +134,7 @@ impl Sharing {
                         "Choose a new, empty folder for this project."
                     );
                 }
+                db.enable_branches(&key)?;
                 next = Some(Settings {
                     key,
                     member: Member { username, ticket },
@@ -134,7 +149,13 @@ impl Sharing {
                 let c = next.as_mut().context("No connected project")?;
                 c.background = v["enabled"].as_bool().context("Missing setting")?;
             }
-            "disconnect" => next = None,
+            "disconnect" => {
+                ensure!(
+                    db.branch_id().is_empty(),
+                    "Switch back to the main draft before disconnecting this folder."
+                );
+                next = None
+            }
             _ => bail!("Unknown sync operation"),
         }
         match &next {
@@ -145,6 +166,6 @@ impl Sharing {
         if op != "background" {
             self.start(home).await;
         }
-        Ok(self.summary())
+        Ok(self.summary(db))
     }
 }

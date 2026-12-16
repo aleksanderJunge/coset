@@ -64,7 +64,7 @@ def verify(tmp):
         sp.run(["ditto","-c","-k","--keepParent",future,archive],check=True)
         sp.run([generator,"--ed-key-file",secret,"--maximum-deltas","0","--download-url-prefix",base,public],check=True)
         assert appid in (public/"appcast.xml").read_text()
-        result=sp.run([exe],stdout=sp.PIPE,stderr=sp.STDOUT,text=True,timeout=32)
+        result=sp.run([exe],cwd=tmp,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,timeout=32)
         print(result.stdout[-1500:],flush=True)
         assert result.returncode==0
         assert "Announced 1.0.2" in result.stdout and "Staged 1.0.2" in result.stdout
@@ -81,5 +81,7 @@ def verify(tmp):
         server.server_close()
 
 
-with tempfile.TemporaryDirectory(prefix="update-",dir=root/".build") as directory:
+# A checkout under Documents would make a fresh test application request
+# access to the user's files when Sparkle swaps the two generated bundles.
+with tempfile.TemporaryDirectory(prefix="coset-updater-") as directory:
     verify(Path(directory))
