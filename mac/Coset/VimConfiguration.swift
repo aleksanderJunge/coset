@@ -6,9 +6,10 @@ enum VimMode: String, Hashable {
     case insert = "INSERT"
     case visual = "VISUAL"
     case visualLine = "V-LINE"
+    case visualBlock = "V-BLOCK"
 
-    var selecting: Bool { self == .visual || self == .visualLine }
-    var mappingMode: Self { self == .visualLine ? .visual : self }
+    var selecting: Bool { self == .visual || self == .visualLine || self == .visualBlock }
+    var mappingMode: Self { selecting ? .visual : self }
 }
 
 struct VimOptions: Equatable {
@@ -21,6 +22,7 @@ struct VimOptions: Equatable {
     var shiftWidth = 2
     var ignoreCase = false
     var smartCase = false
+    var smoothScroll = true
     var clipboard = false
     var timeout = 700
     var indent: String { expandTab ? String(repeating: " ", count: shiftWidth) : "\t" }
@@ -61,6 +63,7 @@ struct VimOptions: Equatable {
         case "autoindent", "ai": autoIndent = on
         case "ignorecase", "ic": ignoreCase = on
         case "smartcase", "scs": smartCase = on
+        case "smoothscroll", "sms": smoothScroll = on
         default: return false
         }
         return true
@@ -77,6 +80,12 @@ struct VimMapping: Equatable {
 struct VimConfig: Equatable {
     var options = VimOptions()
     var leader = "\\"
+    private var globalTail = ""
+    private var localTail: String?
+    var surroundTail: String { localTail ?? globalTail }
+    private var globalSurrounds = [String: VimSurround.Wrapper]()
+    private var localSurrounds = [String: VimSurround.Wrapper]()
+    private(set) var surrounds = [String: VimSurround.Wrapper]()
     private(set) var mappings: [VimMode: [VimMapping]] = [:]
 
     static func tokens(_ input: String, leader: String) -> [String]? {
@@ -100,7 +109,7 @@ struct VimConfig: Equatable {
                 case "bslash": token = "\\"
                 case "left", "right", "up", "down", "home", "end": token = "<" + key.capitalized + ">"
                 case "nop": token = "<Nop>"
-                case "c-r", "c-d", "c-u", "c-f", "c-b", "c-c", "c-h", "c-w":
+                case "c-r", "c-d", "c-u", "c-f", "c-b", "c-c", "c-h", "c-w", "c-g", "c-s", "c-t", "c-]", "c-v":
                     token = "<C-" + key.suffix(1) + ">"
                 default: return nil
                 }
@@ -111,6 +120,73 @@ struct VimConfig: Equatable {
             }
         }
         return result
+    }
+
+    private static func quoted(_ args: inout Substring) -> String? {
+        while let c = args.first, c.isWhitespace { args.removeFirst() }
+        guard let quote = args.first, quote == "'" || quote == "\"" else { return nil }
+        args.removeFirst()
+        var result = ""
+        while let c = args.popFirst() {
+            if c == quote {
+                if c == "'" && args.first == "'" {
+                    result.append("'")
+                    args.removeFirst()
+                    continue
+                }
+                return result
+            }
+            if c == "\\" && quote == "\"" {
+                guard let next = args.popFirst() else { return nil }
+                switch next {
+                case "r": result.append("\r")
+                case "n": result.append("\n")
+                case "t": result.append("\t")
+                case "1"..."7":
+                    if let n = next.asciiValue { result.unicodeScalars.append(UnicodeScalar(n - 48)) }
+                case "\\", "\"": result.append(next)
+                default: return nil
+                }
+            } else {
+                result.append(c)
+            }
+        }
+        return nil
+    }
+
+    /// Only read literal arguments. Neither registration forms nor mappings
+    /// execute Vimscript or load project-supplied configuration.
+    private mutating func registration(_ raw: String) -> Bool {
+        let remove = raw.hasPrefix("SurroundUnregister(")
+        guard let open = raw.firstIndex(of: "("), raw.last == ")" else { return false }
+        var args = raw[raw.index(after: open)...].dropLast()
+        func spaces() { while let c = args.first, c.isWhitespace { args.removeFirst() } }
+        func comma() -> Bool {
+            spaces()
+            return args.popFirst() == ","
+        }
+        guard let scope = Self.quoted(&args), ["g", "b"].contains(scope), comma(), let name = Self.quoted(&args),
+            (1...16).contains(name.count), !name.contains(where: \.isWhitespace)
+        else { return false }
+        if remove {
+            spaces()
+            guard args.isEmpty else { return false }
+            if scope == "b" {
+                localSurrounds.removeValue(forKey: name)
+            } else {
+                globalSurrounds.removeValue(forKey: name)
+            }
+        } else {
+            guard comma(), let template = Self.quoted(&args) else { return false }
+            spaces()
+            let parts = template.components(separatedBy: "\r")
+            guard args.isEmpty, parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+            let wrapper = VimSurround.Wrapper(parts[0], parts[1])
+            guard wrapper.expansion([:]) != nil else { return false }
+            if scope == "b" { localSurrounds[name] = wrapper } else { globalSurrounds[name] = wrapper }
+        }
+        surrounds[name] = localSurrounds[name] ?? globalSurrounds[name]
+        return true
     }
 
     /// Later definitions replace earlier definitions for the same keys.
@@ -138,6 +214,24 @@ struct VimConfig: Equatable {
             if skipping > 0 {
                 if ["endif", "endfor", "endwhile", "endfunction", "endtry"].contains(command) { skipping -= 1 }
                 continue
+            }
+            if command == "call" && (args.hasPrefix("SurroundRegister(") || args.hasPrefix("SurroundUnregister(")) {
+                if !registration(args) { warn("Use a literal surround template with one \\r placeholder") }
+                continue
+            }
+            if command == "let", let equals = args.firstIndex(of: "=") {
+                let name = args[..<equals].trimmingCharacters(in: .whitespaces)
+                if name == "g:surround_insert_tail" || name == "b:surround_insert_tail" {
+                    var value = args[args.index(after: equals)...]
+                    guard let tail = Self.quoted(&value), value.allSatisfy(\.isWhitespace),
+                        tail.unicodeScalars.allSatisfy({ $0.value >= 32 })
+                    else {
+                        warn("Use a quoted text marker after an Insert surround")
+                        continue
+                    }
+                    if name.hasPrefix("b:") { localTail = tail } else { globalTail = tail }
+                    continue
+                }
             }
             if command == "set" || command == "setlocal" {
                 for arg in args.split(whereSeparator: \.isWhitespace) {
@@ -219,6 +313,8 @@ final class VimSettings: ObservableObject {
         " set relativenumber
         " set ignorecase smartcase
         " set clipboard=unnamedplus
+        " set nosmoothscroll
+        " call SurroundRegister('g', 'xx', "\\emph{\r}")
         " inoremap jk <Esc>
         " let mapleader = " "
         " nnoremap <Leader>w :w<CR>

@@ -50,7 +50,7 @@ struct ProjectFile: Identifiable, Hashable {
     }
 }
 
-struct AnchorPair: Equatable {
+struct AnchorPair: Equatable, Codable {
     let a: String
     let b: String
     init(_ v: JSON) {

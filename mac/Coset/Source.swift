@@ -46,7 +46,29 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     private var relativeNumbers = false
     private var tabWidth = 4
     private(set) lazy var vim = VimSession(self)
+    private(set) lazy var vimScroll = VimScroll(self)
     private var decorationTimer: DispatchWorkItem?
+    private var pairCache: TeXPairs?
+    private var tracking: NSTrackingArea?
+    private var hovered: TeXPairs.Pair?
+    private var hoverOrigin: CGPoint?
+    var pairs: TeXPairs {
+        if let pairCache { return pairCache }
+        let result = TeXPairs(modelText)
+        pairCache = result
+        return result
+    }
+    var highlightedPair: TeXPairs.Pair? {
+        guard !applying, !hasMarkedText(), let pairCache else { return nil }
+        if let hovered, hoverOrigin == visibleRect.origin { return hovered }
+        let selection = selectedRange()
+        guard selection.length == 0, selection.location != NSNotFound else { return nil }
+        if let exact = pairCache.match(at: selection.location) { return exact }
+        if selection.location > 0, !vim.enabled || vim.mode == .insert {
+            return pairCache.match(at: selection.location - 1)
+        }
+        return nil
+    }
     var remoteSelections: [(Peer, NSRange)] = [] { didSet { needsDisplay = true } }
     // Never return this private history as NSTextView.undoManager. AppKit's
     // shouldChangeText can register a second, absolute range-based undo.
@@ -134,6 +156,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         return scroll
     }
     @objc private func vimSettingsChanged() {
+        vimScroll.stop(finish: true)
         vim.configure()
         configure()
         needsDisplay = true
@@ -194,6 +217,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     func display(id: String, text: String, selection: NSRange?) {
         let switched = fileID != id
         if !switched && modelText.utf8.elementsEqual(text.utf8) { return }
+        if switched || selection == nil || !vim.enabled { vimScroll.stop(finish: !switched) }
         if switched && VimSettings.shared.enabled { vim.reset() }
         let origin = enclosingScrollView?.contentView.bounds.origin ?? visibleRect.origin
         applying = true
@@ -250,6 +274,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     }
     func textDidChange(_ notification: Notification) {
         guard !applying, !hasMarkedText(), let project, fileID == project.activeID else { return }
+        vimScroll.stop(finish: true)
         let old = modelText as NSString
         let text = string
         let new = text as NSString
@@ -264,10 +289,12 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         announcedEdit = nil
         guard r.length != 0 || !s.isEmpty else { return }
         let removed = old.substring(with: r)
+        let displaced = project.undoPositions.displaced(by: r, file: fileID, replica: project.replica)
         if vim.enabled { vim.didEdit(range: r, replacement: s) }
         modelText = text
         project.typed(range: r, replacement: s, fullText: text)
-        rememberUndo(start: r.location, inserted: s, removed: removed)
+        guard project.activeText.utf8.elementsEqual(text.utf8) else { return }
+        rememberUndo(start: r.location, inserted: s, removed: removed, displaced: displaced)
         typingAttributes = standard
         indexLines()
         if new.length > 80000 {
@@ -299,30 +326,49 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     }
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !applying, let project, project.activeID == fileID else { return }
+        hovered = nil
         if vim.enabled { vim.selectionChanged() }
         project.cursorChanged(selectedRange())
         needsDisplay = true
     }
-    private func rememberUndo(start: Int, inserted: String, removed: String) {
+    private var restoringPoint: UndoPositions.Point?
+    private func rememberUndo(start: Int, inserted: String, removed: String, displaced: UndoPositions.Point?) {
         guard let project, let mark = project.replica.anchor(fileID, NSRange(location: start, length: 0)) else {
             return
         }
         let id = fileID
+        if vim.enabled {
+            project.vimMarks.recordChange(
+                file: id, start: mark,
+                end: inserted.isEmpty
+                    ? mark
+                    : project.replica.anchor(
+                        id,
+                        NSRange(
+                            location: start + inserted.utf16.count
+                                - (inserted.last.map { String($0).utf16.count } ?? 0), length: 0)))
+        }
         let history = self.history
         let single = history.groupingLevel == 0 && !history.isUndoing && !history.isRedoing
         if single { history.beginUndoGrouping() }
         defer { if single { history.endUndoGrouping() } }
+        let point = project.undoPositions.remember(mark, file: id, restoring: restoringPoint)
         history.registerUndo(withTarget: project) { p in
-            guard let v = p.editor, id == v.fileID, let pos = p.replica.resolve(id, mark)?.location else { return }
+            guard let v = p.editor, id == v.fileID, let pos = p.replica.resolve(id, point.mark)?.location else {
+                return
+            }
             let current = v.string as NSString
             let range = NSRange(location: pos, length: (inserted as NSString).length)
             guard
                 NSMaxRange(range) <= current.length
                     && current.substring(with: range).utf8.elementsEqual(inserted.utf8)
+                    && (inserted.isEmpty || p.replica.anchor(id, NSRange(location: pos, length: 0)) == point.mark)
             else {
                 p.notify("Undo skipped a range changed by a coauthor")
                 return
             }
+            v.restoringPoint = displaced
+            defer { v.restoringPoint = nil }
             v.replace(range, with: removed)
         }
         history.setActionName("Typing")
@@ -336,6 +382,110 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         let sel = replacement ?? NSRange(location: range.location + (text as NSString).length, length: 0)
         setSelectedRange(sel)
         scrollRangeToVisible(sel)
+    }
+    private struct UndoPart {
+        let start: UndoPositions.Point
+        let displaced: UndoPositions.Point?
+        let expected: String
+        let original: String
+    }
+    /// Keep disjoint changes disjoint all the way through TextKit, the journal
+    /// and Automerge. Undo re-resolves every edge before applying any of them.
+    @discardableResult func applyEdits(_ edits: [SourceEdit], cursor: Int, restoring: [UndoPositions.Point?] = [])
+        -> Bool
+    {
+        guard isEditable, !hasMarkedText(), let storage = textStorage, let project, project.activeID == fileID,
+            project.activeText.utf8.elementsEqual(modelText.utf8)
+        else { return false }
+        let original = modelText as NSString
+        guard let plan = SourceEdit.plan(edits, in: original), cursor >= 0, cursor <= plan.result.utf16.count else {
+            project.notify("The selected text changed or the edit exceeds the source size limit.")
+            return false
+        }
+        if plan.changes.isEmpty { return true }
+        guard restoring.isEmpty || restoring.count == plan.changes.count else { return false }
+        let id = fileID
+        guard
+            shouldChangeText(
+                inRanges: plan.changes.map { NSValue(range: $0.range) },
+                replacementStrings: plan.changes.map(\.text))
+        else { return false }
+        announcedEdit = nil
+        let displaced = plan.changes.map {
+            project.undoPositions.displaced(by: $0.range, file: id, replica: project.replica)
+        }
+        do {
+            try project.applyEdits(plan.changes, to: id, fullText: plan.result)
+        } catch {
+            project.error(error)
+            return false
+        }
+        let history = self.history
+        let single = history.groupingLevel == 0 && !history.isUndoing && !history.isRedoing
+        if single { history.beginUndoGrouping() }
+        defer { if single { history.endUndoGrouping() } }
+        var undo = [UndoPart]()
+        var offset = 0
+        for (index, item) in plan.changes.enumerated() {
+            let at = item.range.location + offset
+            if let mark = project.replica.anchor(id, NSRange(location: at, length: 0)) {
+                let point = project.undoPositions.remember(
+                    mark, file: id, restoring: restoring.isEmpty ? nil : restoring[index])
+                undo.append(
+                    UndoPart(
+                        start: point, displaced: displaced[index], expected: item.text,
+                        original: original.substring(with: item.range)))
+            }
+            offset += item.text.utf16.count - item.range.length
+        }
+        if undo.count == plan.changes.count {
+            history.registerUndo(withTarget: project) { [undo] p in
+                guard let editor = p.editor, editor.fileID == id else { return }
+                let current = editor.string as NSString
+                var inverse = [SourceEdit]()
+                for part in undo {
+                    guard let at = p.replica.resolve(id, part.start.mark)?.location, at <= current.length else {
+                        return
+                    }
+                    let r = NSRange(location: at, length: part.expected.utf16.count)
+                    guard NSMaxRange(r) <= current.length,
+                        current.substring(with: r).utf8.elementsEqual(part.expected.utf8),
+                        part.expected.isEmpty
+                            || p.replica.anchor(id, NSRange(location: at, length: 0)) == part.start.mark
+                    else {
+                        p.notify("Undo skipped delimiters changed by a coauthor")
+                        return
+                    }
+                    inverse.append(SourceEdit(r, part.original))
+                }
+                if let first = inverse.first {
+                    editor.applyEdits(inverse, cursor: first.range.location, restoring: undo.map(\.displaced))
+                }
+            }
+            history.setActionName("Surround")
+            if vim.enabled, let first = undo.first {
+                project.vimMarks.recordChange(file: id, start: first.start.mark, end: undo.last?.start.mark)
+            }
+        }
+        applying = true
+        storage.beginEditing()
+        for item in plan.changes.reversed() {
+            storage.replaceCharacters(
+                in: item.range, with: NSAttributedString(string: item.text, attributes: standard))
+        }
+        storage.endEditing()
+        modelText = plan.result
+        typingAttributes = standard
+        indexLines()
+        decorationTimer?.cancel()
+        highlight()
+        didChangeText()
+        let caret = NSRange(location: cursor, length: 0)
+        setSelectedRange(caret)
+        applying = false
+        scrollRangeToVisible(caret)
+        project.cursorChanged(caret)
+        return true
     }
     func wrap(_ command: String) {
         let sel = selectedRange()
@@ -356,10 +506,12 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         replace(r, with: out, select: NSRange(location: r.location, length: (out as NSString).length))
     }
     override func keyDown(with event: NSEvent) {
+        hovered = nil
         if vim.handle(event) { return }
         super.keyDown(with: event)
     }
     override func resignFirstResponder() -> Bool {
+        vimScroll.stop(finish: true)
         if vim.enabled { vim.leaveFocus() }
         return super.resignFirstResponder()
     }
@@ -388,7 +540,49 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             .split(separator: " ").map(String.init)
         return list.filter { $0.hasPrefix(partial) && $0 != partial }
     }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: .zero, options: [.inVisibleRect, .mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow],
+            owner: self)
+        tracking = area
+        addTrackingArea(area)
+    }
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        updatePairHover(at: convert(event.locationInWindow, from: nil))
+    }
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        updatePairHover(at: convert(event.locationInWindow, from: nil))
+    }
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        updatePairHover(at: nil)
+    }
+    func updatePairHover(at point: NSPoint?) {
+        var result: TeXPairs.Pair?
+        if let point, visibleRect.contains(point), let lm = layoutManager, let tc = textContainer,
+            lm.numberOfGlyphs > 0
+        {
+            let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+            let glyph = lm.glyphIndex(for: local, in: tc)
+            if glyph < lm.numberOfGlyphs,
+                lm.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: tc).contains(local)
+            {
+                result = pairCache?.match(at: lm.characterIndexForGlyph(at: glyph))
+            }
+        }
+        if result != hovered || hoverOrigin != visibleRect.origin {
+            hoverOrigin = visibleRect.origin
+            hovered = result
+            needsDisplay = true
+        }
+    }
     override func mouseDown(with event: NSEvent) {
+        vimScroll.stop()
+        hovered = nil
         if vim.enabled { vim.flushMapping() }
         if event.modifierFlags.contains(.command) {
             let hit = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
@@ -400,7 +594,13 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             super.mouseDown(with: event)
         }
     }
+    override func scrollWheel(with event: NSEvent) {
+        vimScroll.stop()
+        hovered = nil
+        super.scrollWheel(with: event)
+    }
     func jump(to line: Int) {
+        vimScroll.stop()
         guard !starts.isEmpty else { return }
         let at = starts[max(0, min(starts.count - 1, line - 1))]
         let r = (string as NSString).lineRange(for: NSRange(location: at, length: 0))
@@ -416,10 +616,13 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         if range.length > 0 { showFindIndicator(for: range) }
     }
     var vimVisibleRows: Int { max(1, Int(visibleRect.height / max(1, paragraph.minimumLineHeight))) }
-    func vimDisplayLine(from offset: Int, direction: Int, count: Int) -> Int {
+    func vimDisplayLine(from offset: Int, direction: Int, count: Int, x: CGFloat? = nil) -> Int {
         guard let r = position(offset) else { return offset }
-        let y = max(textContainerOrigin.y, min(bounds.maxY, r.midY + CGFloat(direction * count) * r.height))
-        let target = characterIndexForInsertion(at: NSPoint(x: r.minX, y: y))
+        let b = VimText(text: textStorage!.mutableString, starts: starts)
+        let bottom = position(b.last(b.lastRow))?.midY ?? bounds.maxY
+        let y = max(
+            textContainerOrigin.y + r.height / 2, min(bottom, r.midY + CGFloat(direction * count) * r.height))
+        let target = characterIndexForInsertion(at: NSPoint(x: x ?? r.minX, y: y))
         return target == NSNotFound ? offset : target
     }
     func vimScroll(to offset: Int, align: String) {
@@ -429,12 +632,15 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         restore(CGPoint(x: visibleRect.minX, y: r.minY - inset))
     }
     private func indexLines() {
+        hovered = nil
+        pairCache = nil
         starts = [0]
         for (i, c) in modelText.utf16.enumerated() where c == 10 { starts.append(i + 1) }
         needsDisplay = true
     }
     private func highlight() {
         guard let layout = layoutManager else { return }
+        _ = pairs
         let range = NSRange(location: 0, length: (modelText as NSString).length)
         layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
         if range.length == 0 { return }
@@ -447,7 +653,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         }
         needsDisplay = true
     }
-    private func position(_ offset: Int) -> CGRect? {
+    func position(_ offset: Int) -> CGRect? {
         guard let lm = layoutManager, let container = textContainer, let storage = textStorage else { return nil }
         let n = storage.length
         let o = textContainerOrigin
@@ -469,12 +675,37 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         guard let lm = layoutManager, let container = textContainer else { return }
-        if selectedRange().length == 0, let r = position(selectedRange().location), r.intersects(rect) {
+        if selectedRange().length == 0, let r = vimScroll.cursor ?? position(selectedRange().location),
+            r.intersects(rect)
+        {
             NSColor.coset.withAlphaComponent(0.048).setFill()
             NSRect(x: 0, y: r.minY, width: bounds.width, height: r.height).fill()
         }
+        if let pair = highlightedPair {
+            let origin = textContainerOrigin
+            let clip = rect.offsetBy(dx: -origin.x, dy: -origin.y)
+            let visible = lm.characterRange(
+                forGlyphRange: lm.glyphRange(forBoundingRect: clip, in: container), actualGlyphRange: nil)
+            for token in [pair.open, pair.close]
+            where NSIntersectionRange(token, visible).length > 0 && NSMaxRange(token) <= (textStorage?.length ?? 0)
+            {
+                let glyphs = lm.glyphRange(forCharacterRange: token, actualCharacterRange: nil)
+                lm.enumerateEnclosingRects(
+                    forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                    in: container
+                ) { area, _ in
+                    let box = area.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -1.5, dy: 0.5)
+                    let path = NSBezierPath(roundedRect: box, xRadius: 3, yRadius: 3)
+                    NSColor.coset.withAlphaComponent(0.16).setFill()
+                    path.fill()
+                    NSColor.coset.withAlphaComponent(0.55).setStroke()
+                    path.lineWidth = 0.8
+                    path.stroke()
+                }
+            }
+        }
         if vim.enabled, vim.mode == .normal, window?.firstResponder === self,
-            selectedRange().length == 0, var caret = position(selectedRange().location)
+            selectedRange().length == 0, var caret = vimScroll.cursor ?? position(selectedRange().location)
         {
             caret.size.width = ("M" as NSString).size(withAttributes: [.font: codeFont]).width
             NSColor.coset.withAlphaComponent(0.32).setFill()

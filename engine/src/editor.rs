@@ -53,7 +53,7 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
                           "b":replica.mark(id,index(request,"end")?)?})),
         "resolve" => Ok(json!({"start":replica.resolve(id,string(request,"a")?)?,
                              "end":replica.resolve(id,string(request,"b")?)?})),
-        "edit" | "create" | "rename" | "delete" => {
+        "edit" | "batchEdit" | "create" | "rename" | "delete" => {
             let base = replica.version();
             let mut out_id = id.to_owned();
             match op {
@@ -63,6 +63,21 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
                     index(request, "delete")?,
                     string(request, "text")?,
                 )?,
+                "batchEdit" => {
+                    let edits = request["edits"]
+                        .as_array()
+                        .context("Missing edits")?
+                        .iter()
+                        .map(|edit| {
+                            Ok((
+                                index(edit, "start")?,
+                                index(edit, "delete")?,
+                                string(edit, "text")?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    replica.splice_many(id, &edits)?;
+                }
                 "create" => {
                     out_id = replica.new_text(
                         string(request, "path")?,

@@ -9,11 +9,13 @@ enum QA {
         fflush(stdout)
     }
     static func capture(_ w: NSWindow, _ name: String) {
+        if let view = w.contentView { capture(view, in: view.bounds, name) }
+    }
+    static func capture(_ view: NSView, in area: NSRect, _ name: String) {
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            guard let view = w.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)
-            else { return }
-            view.cacheDisplay(in: view.bounds, to: bitmap)
+            guard let bitmap = view.bitmapImageRepForCachingDisplay(in: area) else { return }
+            view.cacheDisplay(in: area, to: bitmap)
             if let data = bitmap.representation(using: .png, properties: [:]) {
                 try data.write(to: dir.appendingPathComponent(name + ".png"))
                 output("Captured " + name)
@@ -331,6 +333,8 @@ extension QA {
         inoremap jk <Esc>
         nnoremap <leader>j 2j
         nnoremap Q :w<CR>
+        call SurroundRegister('g', 'xx', "\\\\emph{\\r}")
+        call SurroundRegister('g', 'zz', "\\\\begin{\\1Environment \\1}\\r\\\\end{\\1\\1}")
         """
         .write(to: fixture, atomically: true, encoding: .utf8)
         defer {
@@ -373,12 +377,18 @@ extension QA {
             settings.enabled && writer.vim.enabled && guest.vim.enabled, "Vim activation did not reach both windows"
         )
         try require(settings.issues.isEmpty && writer.vim.options.relativeNumber, "Local vimrc not applied")
+        try require(
+            writer.window?.makeFirstResponder(writer) == true, "The test editor cannot receive keyboard input")
         press("wviw")
         try check(sel(), "beta", "visual inner word")
         try await wait("Vim highlighted word") { guest.remoteSelections.first?.1 == writer.selectedRange() }
         press("<Esc>0wciw")
         try require(writer.vim.mode == .insert, "ciw did not switch mode")
         press("new")
+        try require(
+            writer.string.hasPrefix("alpha new gamma"),
+            "First insertion did not reach TextKit (focus \(writer.window?.firstResponder === writer), key \(writer.window?.isKeyWindow==true), editable \(writer.isEditable), marked \(writer.hasMarkedText()), mode \(writer.vim.mode.rawValue), input \(alice.vimStatus.input), length \(writer.string.utf16.count))"
+        )
         try await Task.sleep(nanoseconds: 90_000_000)
         press("erjk")
         try require(writer.vim.mode == .normal, "jk mapping did not finish insertion")
@@ -454,6 +464,7 @@ extension QA {
             try await Task.sleep(nanoseconds: 150_000_000)
             capture(window, "VimEditor")
         }
+        try await checkVimNavigation(alice, bob, writer, guest, press, content)
         let panel = NSWindow(contentViewController: NSHostingController(rootView: VimConfigurationSheet()))
         panel.alphaValue = 0
         panel.ignoresMouseEvents = true
@@ -630,5 +641,289 @@ extension QA {
         }
         output(
             "PASS  Upgrade preserves a second writer, an external save and two pending edits across two launches")
+    }
+}
+
+extension QA {
+    @MainActor static func checkVimNavigation(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView,
+        _ press: (String) -> Void, _ content: (String) -> Void
+    ) async throws {
+        let nested =
+            "\\begin{proof}\n  Assume $x \\in H$.\n  \\begin{proof}inner\\end{proof}\n  % \\end{proof}\n\\end{proof}"
+        content(nested)
+        let proof = nested as NSString
+        let outer = proof.range(of: "\\end{proof}", options: .backwards).location
+        let inner = proof.range(of: "\\begin{proof}", options: .backwards).location
+        let close = proof.range(of: "\\end{proof}").location
+        VimSettings.shared.activate(false)
+        writer.setSelectedRange(NSRange(location: 7, length: 0))
+        try require(writer.highlightedPair?.close.location == outer, "Non-Vim matching command highlight")
+        if let location = writer.position(inner + 3) {
+            writer.scrollRangeToVisible(NSRange(location: inner + 3, length: 1))
+            writer.updatePairHover(at: CGPoint(x: location.minX + 2, y: location.midY))
+            try require(writer.highlightedPair?.close.location == close, "Pointer should highlight the inner proof")
+            try require(writer.selectedRange().location == 7, "Hover moved the insertion point")
+            writer.updatePairHover(at: nil)
+            try require(writer.highlightedPair?.close.location == outer, "Pointer exit lost the caret match")
+        } else {
+            throw CosetError("No glyph for hover")
+        }
+        VimSettings.shared.activate(true)
+        press("%")
+        try require(writer.selectedRange().location == outer, "Forward environment %")
+        press("%")
+        try require(writer.selectedRange().location == 0, "Reverse environment %")
+        if let w = alice.window { capture(w, "MatchedProof") }
+        press("v%")
+        try require(
+            writer.selectedRange() == NSRange(location: 0, length: proof.length), "v% selected a partial command")
+        press("<Esc>gg/inner<CR>vie")
+        try require(proof.substring(with: writer.selectedRange()) == "inner", "Inner environment object")
+        press("<Esc>ggd%")
+        try require(writer.string.isEmpty, "d% left a partial command")
+        press("u")
+        try require(writer.string == nested, "Undo environment delete")
+        output("PASS  Caret and pointer highlights, nested TeX jumps, visual selection and d%")
+
+        let original = "A lemma.\n    Let Ω be a subgroup.\nProof.\n"
+        content(original)
+        try await wait("marks fixture attached") { writer.string == guest.string && alice.unsent == 0 }
+        press("gg/Ω<CR>mamA")
+        let scratch = writer.fileID
+        let markAt = (original as NSString).range(of: "Ω").location
+        try require(alice.vimMarks.get("a", in: alice)?.offset == markAt, "Named mark stored at wrong location")
+        let loaded = VimMarks(defaults: alice.defaults, projectKey: alice.projectKey)
+        try require(loaded.get("a", in: alice)?.offset == markAt, "Reopening did not restore a mark")
+        try require(bob.vimMarks.get("a", in: bob) == nil, "Personal marks leaked to a coauthor")
+        guest.replace(NSRange(location: 0, length: 0), with: "Prefix 🧩.\n")
+        try await wait("marks move on peer insert") {
+            writer.string == guest.string && writer.string.hasPrefix("Prefix")
+        }
+        let exact = (writer.string as NSString).range(of: "Ω").location
+        press("G`a")
+        try require(writer.selectedRange().location == exact, "Coauthor insertion broke exact mark")
+        press("''")
+        try require(
+            writer.selectedRange().location == (writer.string as NSString).range(of: "Proof.").location,
+            "Return mark")
+        press("'a")
+        try require(
+            writer.selectedRange().location == (writer.string as NSString).range(of: "Let").location,
+            "Line mark first nonblank")
+        press("mbgg]`")
+        try require(
+            writer.selectedRange().location == (writer.string as NSString).range(of: "Let").location, "Next mark")
+        press("]`")
+        try require(writer.selectedRange().location == exact, "Next exact mark on same line")
+        alice.select(alice.masterID)
+        try require(alice.vimMarks.get("a", in: alice) == nil, "Lowercase mark crossed files")
+        press("ggma`A")
+        try require(
+            writer.fileID == scratch && writer.selectedRange().location == exact,
+            "Uppercase mark failed to reopen local file")
+        press("``")
+        try require(writer.fileID == alice.masterID, "Return mark across files")
+        let example = writer.string as NSString
+        let opening = example.range(of: #"\begin{proof}"#)
+        let closing = example.range(of: #"\end{proof}"#)
+        try require(opening.location != NSNotFound && closing.location != NSNotFound, "Missing proof in example")
+        writer.setSelectedRange(NSRange(location: opening.location + 3, length: 0))
+        press("zzmB")
+        try require(writer.highlightedPair?.close == closing, "Matcher on the bundled example")
+        if let a = writer.position(opening.location), let z = writer.position(closing.location) {
+            let frame = CGRect(
+                x: 0, y: a.minY - a.height * 0.8, width: writer.visibleRect.width,
+                height: z.maxY - a.minY + a.height * 1.6)
+            capture(writer, in: frame.integral.intersection(writer.visibleRect), "ExampleProof")
+        }
+        press("`A")
+        press(":marks<CR>")
+        try await wait("marks panel") { alice.window?.attachedSheet != nil }
+        if let sheet = alice.window?.attachedSheet { capture(sheet, "VimMarks") }
+        alice.sheet = nil
+        try await wait("marks panel closes") { alice.window?.attachedSheet == nil }
+        press(":delmarks a-b<CR>")
+        try require(
+            alice.vimMarks.get("a", in: alice) == nil && alice.vimMarks.get("b", in: alice) == nil
+                && alice.vimMarks.get("A", in: alice) != nil, "Deleting a range changed other marks")
+        press(":delmarks AB<CR>")
+        output(
+            "PASS  Local and cross-file marks, coauthor insertions, previous jump, persistence, mark list and deletion"
+        )
+
+        try await checkVimSurround(alice, bob, writer, guest, press, content)
+
+        let lines = (1...240).map { "Line \($0) — a displayed line." }.joined(separator: "\n")
+        content(lines)
+        writer.restore(.zero)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let half = max(1, writer.vimVisibleRows / 2)
+        press("<C-d>")
+        try require(writer.selectedRange().location == writer.starts[half], "Ctrl-D should move half a page")
+        let goal = writer.vimScroll.destination
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduce {
+            try require(goal != nil && writer.visibleRect.minY < goal!, "Ctrl-D did not start an animation")
+            writer.vim.selectionChanged(remote: true)
+            try require(writer.vimScroll.destination == goal, "A remote revision interrupted scrolling")
+            writer.vimScroll.retarget(to: writer.starts[half + 1])
+            try require(
+                (writer.vimScroll.destination ?? 0) > goal!, "Scrolling did not track an insertion above it")
+            writer.vimScroll.retarget(to: writer.starts[half])
+            try await Task.sleep(nanoseconds: 60_000_000)
+            try require(
+                writer.visibleRect.minY > 0 && writer.visibleRect.minY < goal!,
+                "No intermediate display frame during Ctrl-D")
+        }
+        press("<C-d>")
+        press("<C-u>")
+        try await wait("Ctrl-D / Ctrl-U smooth settling") { writer.vimScroll.destination == nil }
+        try require(
+            writer.selectedRange().location == writer.starts[half], "Reversed half-page scroll lost its target")
+        try require(abs(writer.visibleRect.minY - (goal ?? writer.visibleRect.minY)) < 1.5, "Overshoot on reversal")
+        press("<C-u>")
+        try await wait("top of source") { writer.vimScroll.destination == nil }
+        try require(
+            writer.visibleRect.minY < 1 && writer.selectedRange().location == 0, "Ctrl-U did not return to top")
+        press(":set nosmoothscroll<CR>3<C-d>")
+        try require(
+            writer.vimScroll.destination == nil && writer.selectedRange().location == writer.starts[3],
+            "Counted instantaneous scrolling")
+        press(":set smoothscroll<CR>G<C-d>gg")
+        try require(
+            writer.vimScroll.destination == nil && writer.selectedRange().location == 0, "Interrupted scrolling")
+        try await wait("navigation fixture sync") { guest.string == lines && alice.unsent == 0 }
+        output("PASS  Smooth half pages, direction reversal, count, cancellation and reduced motion preference")
+    }
+}
+
+extension QA {
+    @MainActor static func checkVimSurround(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView,
+        _ press: (String) -> Void, _ content: (String) -> Void
+    ) async throws {
+        func check(_ input: String, _ expected: String) throws {
+            press(input)
+            try require(
+                writer.string == expected,
+                "Surround \(input) produced \(String(reflecting:writer.string)) instead of \(String(reflecting:expected))"
+            )
+        }
+        content("alpha beta")
+        try check("ysiw)", "(alpha) beta")
+        try check("u", "alpha beta")
+        try check("<C-r>", "(alpha) beta")
+        try check("cs)[", "[ alpha ] beta")
+        try check("ds[", "alpha beta")
+        try check("ysw]", "[alpha] beta")
+        try check("/beta<CR>.", "[alpha] [beta]")
+        try check("cs]\"", "[alpha] \"beta\"")
+        try check("ds\"", "[alpha] beta")
+        try check("gglds]", "alpha beta")
+        try check("ysiwxx", "\\emph{alpha} beta")
+        try check("ldsxx", "alpha beta")
+        try check("ysiwzzlemma<CR>", "\\begin{lemma}alpha\\end{lemma} beta")
+        try check("dszzlemma<CR>", "alpha beta")
+        try check("ysiwcfrac<BS><C-u>textit<CR>", "\\textit{alpha} beta")
+        try check("csclproof<CR>", "\\begin{proof}alpha\\end{proof} beta")
+        try check("cslllemma<CR>", "\\begin{lemma}alpha\\end{lemma} beta")
+        try check("dsl", "alpha beta")
+        try check("ysiwlproof<Esc>", "alpha beta")
+        try check("ysiwfexp<CR>", "exp(alpha) beta")
+        try check("dsf", "alpha beta")
+        try check("viws$", "$alpha$ beta")
+        try check("ds$", "alpha beta")
+        try check("ysiw<lt>em class=\"word\">", "<em class=\"word\">alpha</em> beta")
+        try check("csttstrong>", "<strong>alpha</strong> beta")
+        try check("dst", "alpha beta")
+        try check("cswb", "(alpha) beta")
+        try check("cs)lproof<CR>", "\\begin{proof}alpha\\end{proof} beta")
+        try check("/beta<CR>.", "\\begin{proof}alpha\\end{proof} beta")
+        content("((alpha))")
+        try check("llds2)", "(alpha)")
+        content("  alpha\n  beta\n")
+        try check("yssB", "  {alpha}\n  beta\n")
+        let proofBlock = "  \\begin{proof}\n      alpha\n      beta\n  \\end{proof}\n"
+        try check("u2ySSlproof<CR>", proofBlock)
+        try check("dsl", "  alpha\n  beta\n")
+        try check("u", proofBlock)
+        try check("u", "  alpha\n  beta\n")
+        try check("ggVjs]", "  [\n  alpha\n  beta\n  ]\n")
+        try check("ugg^viwS}", "  {\n      alpha\n  }\n  beta\n")
+        try check("u", "  alpha\n  beta\n")
+        content("")
+        try check("i<C-s>)x<Esc>", "(x)")
+        try check("u", "")
+        try check("i<C-g>s$Ω<Esc>", "$Ω$")
+        try check("u", "")
+        try check("i<C-g>Slproof<CR>Q<Esc>", "\\begin{proof}\n    Q\n\\end{proof}")
+        try check("u", "")
+        output("PASS  Surround operators, dot, custom templates, tags, TeX, linewise, Visual and Insert")
+        let columns = "aα  X\nb🧩  Y\ncΩ  Z"
+        content(columns)
+        try await wait("block fixture attached") {
+            writer.string == guest.string && alice.unsent == 0 && bob.unsent == 0
+        }
+        press("l<C-v>2j2l")
+        try require(
+            writer.vim.mode == .visualBlock && writer.selectedRanges.count == 3, "Native multi-line block selection"
+        )
+        try check("S]", "a[α]  X\nb[🧩]  Y\nc[Ω]  Z")
+        try check("u", columns)
+        try await wait("block undo") { writer.string == guest.string && alice.unsent == 0 }
+        press("gg0l<C-v>2j2l")
+        guest.replace(NSRange(location: 0, length: 0), with: "Prefix.\n")
+        try await wait("block moves with remote insertion") {
+            writer.string == "Prefix.\n" + columns && bob.unsent == 0
+        }
+        try check("s)", "Prefix.\na(α  )X\nb(🧩  )Y\nc(Ω  )Z")
+        try check("u", "Prefix.\n" + columns)
+        output("PASS  Block surround, trailing spaces, Unicode columns, grouped undo and remote line insertion")
+
+        content("alpha beta")
+        try await wait("surround fixture attached") {
+            writer.string == guest.string && alice.unsent == 0 && bob.unsent == 0
+        }
+        press("ysiwlproof")
+        guest.replace(NSRange(location: 2, length: 0), with: "β")
+        try await wait("coauthor edit during prompt") { writer.string == "alβpha beta" && bob.unsent == 0 }
+        try check("<CR>", "\\begin{proof}alβpha\\end{proof} beta")
+        try await wait("wrapped after remote edit") { writer.string == guest.string && alice.unsent == 0 }
+        let at = (guest.string as NSString).range(of: "β").location
+        guest.replace(NSRange(location: at, length: 0), with: "Ω")
+        try await wait("coauthor edit inside new wrapper") { writer.string.contains("Ωβ") && bob.unsent == 0 }
+        try check("u", "alΩβpha beta")
+        try await wait("undo keeps collaborator's text") { guest.string == writer.string && alice.unsent == 0 }
+        try check("<C-r>", "\\begin{proof}alΩβpha\\end{proof} beta")
+        try await wait("redo wrapper") { guest.string == writer.string && alice.unsent == 0 }
+        press("ggcslllemma")
+        guest.replace(NSRange(location: 7, length: 5), with: "theorem")
+        try await wait("coauthor changed delimiter") {
+            writer.string == guest.string && writer.string.contains("theorem")
+        }
+        try check("<CR>", "\\begin{theorem}alΩβpha\\end{proof} beta")
+        content("alpha")
+        try check("ysiw)cs)]", "[alpha]")
+        try await wait("two local wraps") { writer.string == guest.string && alice.unsent == 0 }
+        guest.replace(NSRange(location: 3, length: 0), with: "β")
+        try await wait("coauthor edit after replacement") { writer.string == "[alβpha]" && bob.unsent == 0 }
+        try check("u", "(alβpha)")
+        try check("u", "alβpha")
+        try check("<C-r><C-r>", "[alβpha]")
+        try check("xu", "[alβpha]")
+        try check("u", "(alβpha)")
+        try check("yss)", "((alβpha))")
+        try await wait("identical adjacent delimiters") { writer.string == guest.string && alice.unsent == 0 }
+        press("ggcs)lproof")
+        guest.replace(NSRange(location: 0, length: 1), with: "")
+        try await wait("deleted outer opener") { writer.string == "(alβpha))" && bob.unsent == 0 }
+        try check("<CR>", "(alβpha))")
+        try check("u", "(alβpha))")
+        try require(
+            writer.string == guest.string && alice.unsent == 0,
+            "Undo mistook a neighboring matching delimiter for a deleted one")
+
+        output("PASS  Undo, redo and surround prompts preserve concurrent edits and detect changed delimiters")
     }
 }

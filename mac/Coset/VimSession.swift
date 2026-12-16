@@ -7,7 +7,7 @@ final class VimStatus: ObservableObject {
 }
 
 /// Interprets keys for one source view. Never owns the text. All edits reenter
-/// SourceView.replace or the native text input system, just like ordinary typing.
+/// SourceView or the native text input system, just like ordinary typing.
 final class VimSession {
     unowned let editor: SourceView
     private var settings: VimSettings { .shared }
@@ -20,6 +20,9 @@ final class VimSession {
     private(set) var mode = VimMode.normal
     private var head = 0, anchor = 0
     private var desiredColumn: Int?
+    private var pageColumn: CGFloat?
+    private var halfPageCount: Int?
+    private static let pages = ["<C-u>", "<C-d>", "<C-b>", "<C-f>"]
     private var moving = false
 
     private var op = ""
@@ -38,12 +41,16 @@ final class VimSession {
     private var find: (key: String, char: String)?
     private var search: (pattern: String, forward: Bool, word: Bool)?
     private var prompt = ""
+    private var surround: VimSurround.Input?
+    private var passages = [VimSurround.Passage]()
+    private var blockEnds: (AnchorPair, AnchorPair)?
     private var mapping = [String]()
     private var pendingWork: DispatchWorkItem?
     private var group: UndoManager?
     private struct Change {
         let keys: [String]
         var insertion: String?
+        var isSurround = false
     }
     private var lastChange: Change?
     private var inserting: Change?
@@ -62,10 +69,14 @@ final class VimSession {
         update()
     }
     func reset() {
+        editor.vimScroll.stop()
+        pageColumn = nil
         flushMapping()
         finishGroup()
-        clear()
+        let wasBlock = mode == .visualBlock
         mode = .normal
+        clear()
+        if wasBlock { move(head, scroll: false) }
         inserting = nil
         desiredColumn = nil
         update()
@@ -78,11 +89,19 @@ final class VimSession {
         strokes.removeAll(keepingCapacity: true)
         register = ""
         prompt = ""
+        surround = nil
+        passages.removeAll()
+        if mode != .visualBlock { blockEnds = nil }
     }
     private func update() {
         let status = project?.vimStatus
         if status?.mode != mode { status?.mode = mode }
-        let label = prompt.isEmpty ? (strokes + mapping).joined() : prompt
+        let label: String
+        if let input = surround, let question = input.hint {
+            label = question + input.entered
+        } else {
+            label = prompt.isEmpty ? (strokes + mapping).joined() : prompt
+        }
         if status?.input != label { status?.input = label }
         editor.needsDisplay = true
     }
@@ -91,7 +110,26 @@ final class VimSession {
         let b = buffer
         head = mode == .insert ? max(0, min(location, b.length)) : b.point(location)
         let range: NSRange
-        if mode == .visualLine {
+        if mode == .visualBlock {
+            // Retain both corners across a collaborator's insertion above a block.
+            if let replica = project?.replica,
+                let a = replica.anchor(editor.fileID, NSRange(location: anchor, length: 0)),
+                let z = replica.anchor(editor.fileID, NSRange(location: head, length: 0))
+            {
+                blockEnds = (a, z)
+            }
+            let ranges = b.block(from: anchor, through: head, tab: options.tabStop, toEnd: desiredColumn == Int.max)
+            moving = true
+            if ranges.isEmpty {
+                editor.setSelectedRange(NSRange(location: head, length: 0))
+            } else {
+                editor.setSelectedRanges(
+                    ranges.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+            }
+            if scroll { editor.scrollRangeToVisible(NSRange(location: head, length: 0)) }
+            moving = false
+            return
+        } else if mode == .visualLine {
             range = b.lineRange(b.row(anchor), b.row(head))
         } else if mode == .visual {
             let start = min(anchor, head)
@@ -109,7 +147,27 @@ final class VimSession {
     /// between keystrokes. Do not retain absolute endpoints across such edits.
     func selectionChanged(remote: Bool = false) {
         guard enabled, !moving else { return }
+        if !remote {
+            editor.vimScroll.stop()
+            pageColumn = nil
+        }
+        defer {
+            if remote { editor.vimScroll.retarget(to: head) }
+        }
         let selected = editor.selectedRange()
+        if mode == .visualBlock {
+            if remote, let replica = project?.replica, let ends = blockEnds,
+                let a = replica.resolve(editor.fileID, ends.0)?.location,
+                let z = replica.resolve(editor.fileID, ends.1)?.location
+            {
+                anchor = buffer.point(a)
+                move(z, scroll: false)
+                update()
+                return
+            }
+            mode = .normal
+            clear()
+        }
         if remote {
             desiredColumn = nil
             if mode == .insert { inserting = nil }
@@ -173,6 +231,7 @@ final class VimSession {
         inserting = nil
         finishGroup()
         let at = editor.selectedRange().location
+        if let project { project.vimMarks.set("^", at: at, in: project) }
         mode = .normal
         if moveBack {
             let b = buffer
@@ -206,7 +265,12 @@ final class VimSession {
         replaying = true
         defer { replaying = false }
         for _ in 0..<times {
-            for key in change.keys { run(key) }
+            for (index, key) in change.keys.enumerated() {
+                run(key)
+                // A failed target consumes the whole repeat. Never interpret
+                // the remaining wrapper name as individual Normal commands.
+                if change.isSurround && strokes.isEmpty && index + 1 < change.keys.count { return }
+            }
             if mode == .insert {
                 if let text = change.insertion, !text.isEmpty { editor.replace(editor.selectedRange(), with: text) }
                 finishInsert()
@@ -251,7 +315,12 @@ final class VimSession {
             run("<Esc>")
             return true
         }
-        if !prompt.isEmpty {
+        if surround != nil || mode == .insert && (prefix == "<C-g>" || key == "<C-s>" || key == "<C-g>") {
+            flushMapping()
+            run(key)
+            return true
+        }
+        if !prompt.isEmpty || ["m", "'", "`", "[", "]", "g'", "g`"].contains(prefix) {
             run(key)
             return true
         }
@@ -318,8 +387,17 @@ final class VimSession {
 
     private func run(_ key: String) {
         defer { update() }
+        if !Self.pages.contains(key) {
+            editor.vimScroll.stop(finish: true)
+            pageColumn = nil
+        }
         if key == "<Nop>" { return }
         if key == "<Esc>" || key == "<C-c>" {
+            if surround != nil || prefix == "<C-g>" {
+                clear()
+                return
+            }
+            if mode.selecting { saveVisualMarks() }
             if mode == .insert {
                 finishInsert()
             } else {
@@ -330,7 +408,30 @@ final class VimSession {
             }
             return
         }
+        if var input = surround {
+            strokes.append(key)
+            let action = input.read(key, templates: config.surrounds)
+            surround = input
+            readSurround(action, input: input)
+            return
+        }
         if mode == .insert {
+            if prefix == "<C-g>" || key == "<C-s>" {
+                let trigger = prefix == "<C-g>" ? (key == "s" || key == "S") : true
+                clear()
+                if trigger {
+                    strokes.append(key)
+                    beginSurround(
+                        VimSurround.Edges(wrapping: editor.selectedRange()),
+                        input: .init(style: key == "S" ? .indented : .inline, inserting: true))
+                }
+                return
+            }
+            if key == "<C-g>" {
+                prefix = key
+                strokes.append(key)
+                return
+            }
             literal(key)
             return
         }
@@ -347,6 +448,17 @@ final class VimSession {
             let waiting = prefix
             prefix = ""
             switch waiting {
+            case "m":
+                if let p = project, !p.vimMarks.set(key, at: head, in: p) { notify("Choose a letter for the mark") }
+                clear()
+            case "'", "`", "g'", "g`":
+                goToMark(key, linewise: waiting.hasSuffix("'"), remember: !waiting.hasPrefix("g"))
+            case "[", "]":
+                guard key == "`" || key == "'" else {
+                    clear()
+                    return
+                }
+                adjacentMark(forward: waiting == "]", linewise: key == "'")
             case "\"":
                 if key.count == 1 && "abcdefghijklmnopqrstuvwxyz0123456789+*\"_".contains(key) {
                     register = key
@@ -361,7 +473,9 @@ final class VimSession {
                 find = (waiting, key)
                 findChar(waiting, key, repeating: false)
             case "i", "a":
-                guard let range = b.object(key, at: head, around: waiting == "a", count: amount) else {
+                guard
+                    let range = b.object(key, at: head, around: waiting == "a", count: amount, pairs: editor.pairs)
+                else {
                     clear()
                     return
                 }
@@ -389,6 +503,7 @@ final class VimSession {
                 edit(range, with: replacement, at: range.location)
             case "g":
                 switch key {
+                case "'", "`": prefix = "g" + key
                 case "g", "e", "E", "j", "k", "_": motion("g" + key)
                 case "c", "u", "U", "~": startOperator("g" + key)
                 case "t", "T":
@@ -412,12 +527,50 @@ final class VimSession {
             if digits.count < 4 { digits += key } else { clear() }
             return
         }
+        if mode == .visualBlock {
+            if key == "s" || key == "S" {
+                let spans = b.block(
+                    from: anchor, through: head, tab: options.tabStop, toEnd: desiredColumn == Int.max,
+                    trim: key == "S")
+                let edges = spans.map { VimSurround.Edges(wrapping: $0) }
+                beginSurround(edges, input: .init())
+                return
+            }
+            guard
+                [
+                    "h", "j", "k", "l", "0", "^", "$", "|", "G", "<Left>", "<Right>", "<Down>", "<Up>", "<C-d>",
+                    "<C-u>", "<C-f>", "<C-b>", "v", "V", "<C-v>", "o", "O", "w", "W", "b", "B", "e", "E", "%",
+                ]
+                .contains(key)
+            else {
+                clear()
+                notify("Use s or S to surround a block, or press Escape to cancel")
+                return
+            }
+        }
+        if key == "s" || key == "S" {
+            switch op {
+            case "y":
+                op = "y" + key
+                return
+            case "ys", "yS":
+                apply(b.lineRange(line, line + amount - 1), linewise: true)
+                return
+            case "d", "c":
+                surround = .init(style: key == "S" && op == "c" ? .indented : .inline, target: true, amount: amount)
+                return
+            case "" where mode.selecting:
+                startOperator("y" + key)
+                return
+            default: break
+            }
+        }
         if !op.isEmpty && (op == key || op == "g" + key) {
             apply(b.lineRange(line, line + amount - 1), linewise: true)
             return
         }
         switch key {
-        case "\"", "f", "F", "t", "T", "g", "z":
+        case "\"", "f", "F", "t", "T", "g", "z", "m", "'", "`", "[", "]":
             prefix = key
             return
         case "i" where !op.isEmpty || mode.selecting, "a" where !op.isEmpty || mode.selecting:
@@ -469,8 +622,9 @@ final class VimSession {
         }
         desiredColumn = nil
         switch key {
-        case "v", "V":
-            let next: VimMode = key == "v" ? .visual : .visualLine
+        case "v", "V", "<C-v>":
+            let next: VimMode = key == "v" ? .visual : (key == "V" ? .visualLine : .visualBlock)
+            if mode == next { saveVisualMarks() }
             if !mode.selecting { anchor = head }
             mode = mode == next ? .normal : next
             move(head)
@@ -538,6 +692,85 @@ final class VimSession {
         }
     }
 
+    private func beginSurround(_ edges: VimSurround.Edges, input: VimSurround.Input) {
+        beginSurround([edges], input: input)
+    }
+    private func beginSurround(_ spans: [VimSurround.Edges], input: VimSurround.Input) {
+        guard let project, !spans.isEmpty else {
+            clear()
+            return
+        }
+        let b = buffer
+        let held = spans.compactMap {
+            VimSurround.Passage($0, in: b, file: editor.fileID, replica: project.replica)
+        }
+        guard held.count == spans.count else {
+            clear()
+            return
+        }
+        passages = held
+        surround = input
+    }
+    private func readSurround(_ action: VimSurround.Input.Action, input: VimSurround.Input) {
+        switch action {
+        case .more: return
+        case .cancel: clear()
+        case .target(let name, let count, let custom):
+            let b = buffer
+            let at = b.point(editor.selectedRange().location)
+            let edges: VimSurround.Edges?
+            if let custom {
+                edges = VimSurround.customTarget(custom, in: b, at: at, count: count, pairs: editor.pairs)
+            } else {
+                edges = VimSurround.target(name, in: b, pairs: editor.pairs, at: at, count: count)
+            }
+            guard let edges else {
+                clear()
+                notify("No matching surround")
+                return
+            }
+            if op == "d" && edges.left.length == 0 && edges.right.length == 0 {
+                clear()
+                return
+            }
+            beginSurround(edges, input: input)
+            if op == "d" { finishSurround(.empty, input: input) }
+        case .wrap(let wrapper): finishSurround(wrapper, input: input)
+        }
+    }
+    private func finishSurround(_ wrapper: VimSurround.Wrapper, input: VimSurround.Input) {
+        defer { clear() }
+        let b = buffer
+        guard let project, !passages.isEmpty else { return }
+        var edits = [SourceEdit]()
+        var at = 0
+        for (i, passage) in passages.enumerated() {
+            guard let edges = passage.resolve(in: b, file: editor.fileID, replica: project.replica) else {
+                notify("Surround cancelled because a delimiter changed")
+                return
+            }
+            let end = input.fromInsert ? wrapper.right + config.surroundTail : wrapper.right
+            let plan = VimSurround.plan(
+                edges, wrapper: .init(wrapper.left, end), style: input.style, extraSpace: input.extraSpace, in: b,
+                indent: options.indent)
+            if i == 0 { at = input.fromInsert ? plan.inside : edges.left.location }
+            edits += plan.edits
+        }
+        if mode == .visualBlock { saveVisualMarks() }
+        moving = true
+        let accepted = editor.applyEdits(edits, cursor: at)
+        moving = false
+        guard accepted else { return }
+        if input.fromInsert {
+            inserting = nil
+        } else {
+            if !replaying && !mode.selecting { lastChange = Change(keys: strokes, isSurround: true) }
+            mode = .normal
+        }
+        desiredColumn = nil
+        move(at)
+    }
+
     private func findChar(_ key: String, _ ch: String, repeating: Bool) {
         let forward = key == "f" || key == "t"
         guard
@@ -573,12 +806,29 @@ final class VimSession {
             while target > b.begin(line + n - 1) && b.kind(target) == 0 { target = b.previous(target) }
             inclusive = true
         case "|": target = b.atColumn(n - 1, line: line, tab: options.tabStop)
-        case "j", "k", "<Up>", "<Down>", "<C-u>", "<C-d>", "<C-f>", "<C-b>":
-            let direction = ["j", "<Down>", "<C-d>", "<C-f>"].contains(key) ? 1 : -1
+        case "<C-u>", "<C-d>", "<C-f>", "<C-b>":
+            let direction = ["<C-d>", "<C-f>"].contains(key) ? 1 : -1
+            let half = ["<C-d>", "<C-u>"].contains(key)
             let rows = editor.vimVisibleRows
-            let delta =
-                !key.hasPrefix("<C-") || hasCount ? n : (["<C-u>", "<C-d>"].contains(key) ? rows / 2 : rows)
-            let dest = max(0, min(b.lastRow, line + direction * max(1, delta)))
+            if half && hasCount { halfPageCount = n }
+            let distance = half ? (halfPageCount ?? max(1, rows / 2)) : n * max(1, rows - 2)
+            guard let before = editor.position(head) else {
+                clear()
+                return
+            }
+            pageColumn = pageColumn ?? before.minX
+            target = b.point(
+                editor.vimDisplayLine(from: head, direction: direction, count: distance, x: pageColumn))
+            if op.isEmpty, let after = editor.position(target) {
+                move(target, scroll: false)
+                editor.vimScroll.page(from: before, to: after, animated: options.smoothScroll)
+                clear()
+                return
+            }
+            linewise = true
+        case "j", "k", "<Up>", "<Down>":
+            let direction = ["j", "<Down>"].contains(key) ? 1 : -1
+            let dest = max(0, min(b.lastRow, line + direction * n))
             if dest == line && !op.isEmpty {
                 clear()
                 return
@@ -596,15 +846,33 @@ final class VimSession {
             target = b.first(hasCount ? n - 1 : key == "G" ? b.lastRow : 0)
             linewise = true
         case "%":
-            if hasCount && n <= 100 {
-                target = b.first(max(0, ((b.lastRow + 1) * n + 99) / 100 - 1))
-                linewise = true
-            } else {
-                guard let match = b.matchingPair(at: head) else {
+            if hasCount {
+                guard n <= 100 else {
                     clear()
                     return
                 }
-                target = match
+                target = b.first(max(0, ((b.lastRow + 1) * n + 99) / 100 - 1))
+                linewise = true
+            } else {
+                guard let pair = editor.pairs.jump(at: head, before: b.end(line)) else {
+                    clear()
+                    return
+                }
+                let mate = pair.other(at: head)
+                // Multi-character TeX commands are indivisible endpoints for
+                // operators. A plain jump always lands on the backslash.
+                if !op.isEmpty && (NSLocationInRange(head, pair.open) || NSLocationInRange(head, pair.close)) {
+                    apply(pair.outside)
+                    return
+                }
+                target = mate.location
+                if mode == .visual || !op.isEmpty {
+                    if mode == .visual && head == anchor {
+                        if NSLocationInRange(head, pair.open) { anchor = pair.open.location }
+                        if NSLocationInRange(head, pair.close) { anchor = b.previous(NSMaxRange(pair.close)) }
+                    }
+                    if target > head { target = b.previous(NSMaxRange(mate)) }
+                }
                 inclusive = true
             }
         case "{", "}": target = b.paragraph(from: head, direction: key == "}" ? 1 : -1, count: n)
@@ -625,6 +893,7 @@ final class VimSession {
                 }
             }
         }
+        if ["gg", "G", "%", "{", "}"].contains(key), target != head { rememberJump() }
         finishMotion(target, inclusive: inclusive, linewise: linewise)
     }
     private func finishMotion(_ target: Int, inclusive: Bool = false, linewise: Bool = false) {
@@ -673,6 +942,7 @@ final class VimSession {
         }
     }
     private func apply(_ range: NSRange, linewise: Bool = false) {
+        if mode.selecting { saveVisualMarks() }
         let b = buffer
         guard NSMaxRange(range) <= b.length else {
             clear()
@@ -680,6 +950,23 @@ final class VimSession {
         }
         let first = b.row(range.location)
         let last = b.row(range.length > 0 ? NSMaxRange(range) - 1 : range.location)
+        if op == "ys" || op == "yS" {
+            let style: VimSurround.Style = op == "yS" ? .indented : mode == .visualLine ? .lines : .inline
+            var start = range.location
+            var end = NSMaxRange(range)
+            if linewise {
+                start = b.first(first)
+                end = b.end(last)
+            } else if !mode.selecting && (strokes.last == "w" || strokes.last == "W")
+                && strokes.dropLast().last != "a"
+            {
+                while end > start && b.kind(b.previous(end)) == 0 { end = b.previous(end) }
+            }
+            beginSurround(
+                VimSurround.Edges(wrapping: NSRange(location: start, length: max(0, end - start))),
+                input: .init(style: style))
+            return
+        }
         let before = b.text.substring(with: range)
         switch op {
         case "y", "d", "c":
@@ -873,6 +1160,7 @@ final class VimSession {
             result = found
         }
         desiredColumn = nil
+        if result != head { rememberJump() }
         finishMotion(result)
         if let match = search, match.pattern == pattern && mode == .normal && !replaying {
             let range = NSRange(location: result, length: pattern.utf16.count)
@@ -880,12 +1168,103 @@ final class VimSession {
         }
     }
 
+    private func rememberJump() {
+        guard let project, op.isEmpty else { return }
+        let offset = mode.selecting ? head : editor.selectedRange().location
+        project.vimMarks.set("'", at: offset, in: project)
+    }
+    private func saveVisualMarks() {
+        guard let project, mode.selecting else { return }
+        var sel = editor.selectedRange()
+        if mode == .visualBlock, let last = editor.selectedRanges.last { sel = NSUnionRange(sel, last.rangeValue) }
+        guard sel.length > 0, NSMaxRange(sel) <= buffer.length else { return }
+        project.vimMarks.set("<", at: sel.location, in: project)
+        project.vimMarks.set(">", at: buffer.previous(NSMaxRange(sel)), in: project)
+    }
+    func goToMark(_ name: String, linewise: Bool, remember: Bool = true) {
+        guard let project, let hit = project.vimMarks.get(name, in: project) else {
+            notify("Mark \(name) is not set")
+            clear()
+            return
+        }
+        if hit.file != editor.fileID && (mode.selecting || !op.isEmpty) {
+            notify("A selection must stay in one file")
+            clear()
+            return
+        }
+        if remember { rememberJump() }
+        if hit.file != editor.fileID { project.select(hit.file) }
+        guard editor.fileID == hit.file else {
+            clear()
+            return
+        }
+        desiredColumn = nil
+        let target = linewise ? buffer.first(buffer.row(hit.offset)) : buffer.point(hit.offset)
+        finishMotion(target, linewise: linewise)
+    }
+    private func adjacentMark(forward: Bool, linewise: Bool) {
+        guard let project else {
+            clear()
+            return
+        }
+        let b = buffer
+        func coordinate(_ n: Int) -> Int { linewise ? b.row(n) : n }
+        let here = coordinate(head)
+        let candidates = project.vimMarks.locations(in: project, filter: VimMarks.lower)
+        let next = Set(candidates.map { coordinate($0.offset) }).filter { forward ? $0 > here : $0 < here }
+            .sorted(by: forward ? (<) : (>))
+        guard next.count >= count else {
+            clear()
+            return
+        }
+        let at = next[count - 1]
+        rememberJump()
+        finishMotion(linewise ? b.first(at) : at, linewise: linewise)
+    }
+    private func markCommand(_ value: String, project p: Project) -> Bool {
+        let words = value.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        let verb = words.first.map(String.init) ?? ""
+        let args = words.count > 1 ? words[1].trimmingCharacters(in: .whitespaces) : ""
+        switch verb {
+        case "ma", "mark":
+            if !VimMarks.named(args) {
+                notify("Use :mark followed by a letter")
+            } else {
+                p.vimMarks.set(args, at: editor.selectedRange().location, in: p)
+            }
+        case "marks":
+            guard let filter = VimMarks.expand(args) else {
+                notify("Invalid marks")
+                return true
+            }
+            p.vimMarks.filter = filter
+            p.sheet = .marks
+        case "delm", "delmarks":
+            guard !args.isEmpty, let names = VimMarks.expand(args) else {
+                notify("Use :delmarks a or :delmarks a-z")
+                return true
+            }
+            p.vimMarks.remove(names, file: p.activeID)
+        case "delm!", "delmarks!":
+            p.vimMarks.remove(VimMarks.lower, file: p.activeID)
+        default:
+            if value.count == 2 && value.first == "'" {
+                goToMark(String(value.suffix(1)), linewise: true)
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
     private func command(_ value: String) {
         guard let p = project else { return }
         if let line = Int(value), line > 0 {
+            rememberJump()
             move(buffer.first(line - 1))
             return
         }
+        if markCommand(value, project: p) { return }
         switch value {
         case "w", "write": p.saveNow()
         case "q", "quit", "wq", "x":

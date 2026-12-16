@@ -50,6 +50,13 @@ if [[ "$id" == studio.coset.nightly ]]; then
     for property in CFBundleName CFBundleDisplayName; do
         /usr/libexec/PlistBuddy -c "Set :$property Coset Nightly" "$app/Info.plist"
     done
+    # Label trial builds independently of the public appcast.
+    if [[ -n "${COSET_NIGHTLY_VERSION:-}" ]]; then
+        [[ "$COSET_NIGHTLY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        [[ "${COSET_NIGHTLY_BUILD:-}" =~ ^[0-9]+$ ]]
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $COSET_NIGHTLY_VERSION" "$app/Info.plist"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $COSET_NIGHTLY_BUILD" "$app/Info.plist"
+    fi
 fi
 ditto "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle.framework"
 cp "$sparkle/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"

@@ -375,6 +375,43 @@ impl Replica {
         self.doc.update_text(&body, text)?;
         self.touch(&self.object(id)?)
     }
+    /// Apply disjoint UTF-16 ranges in a single change. Keeping the span
+    /// between delimiters intact preserves its character IDs for coauthors,
+    /// anchors and undo. Ranges refer to the same pre-edit document.
+    fn splice_many(&mut self, id: &str, edits: &[(usize, usize, &str)]) -> Result<()> {
+        ensure!(!edits.is_empty(), "Empty edit list");
+        let body = self.body(id)?;
+        let original = self.doc.text(&body)?;
+        let units: Vec<_> = original.encode_utf16().collect();
+        let boundary =
+            |n: usize| n <= units.len() && !matches!(units.get(n), Some(0xdc00..=0xdfff));
+        let mut previous = 0;
+        let mut bytes = original.len();
+        for &(start, delete, text) in edits {
+            let stop = start.checked_add(delete).context("Invalid edit range")?;
+            ensure!(
+                start >= previous && boundary(start) && boundary(stop),
+                "Invalid or overlapping UTF-16 edits"
+            );
+            ensure!(!text.contains('\0'), "Invalid source text");
+            bytes -= String::from_utf16(&units[start..stop])?.len();
+            bytes += text.len();
+            previous = stop;
+        }
+        ensure!(bytes <= 4 * 1024 * 1024, "Source file too large");
+        let obj = self.object(id)?;
+        // The adapter closes prior transactions before requesting this batch.
+        let result = (|| {
+            for &(start, delete, text) in edits.iter().rev() {
+                self.doc.splice_text(&body, start, delete as isize, text)?;
+            }
+            self.touch(&obj)
+        })();
+        if result.is_err() {
+            self.doc.rollback();
+        }
+        result
+    }
     pub fn splice(&mut self, id: &str, start: usize, delete: usize, value: &str) -> Result<()> {
         let body = self.body(id)?;
         let len = self.doc.length(&body);

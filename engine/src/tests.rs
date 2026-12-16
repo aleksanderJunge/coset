@@ -168,3 +168,51 @@ fn unknown_disk_heads_are_rejected_before_editing() -> Result<()> {
     assert_eq!(doc.version(), before);
     Ok(())
 }
+
+#[test]
+fn surrounded_text_retains_ids_and_concurrent_writing() -> Result<()> {
+    let mut local = Replica::new();
+    let id = local.new_text("proof.tex", "A 🧩 lemma.")?;
+    let base = local.version();
+    let anchored = local.mark(&id, 5)?;
+    let mut peer = Replica::load(&local.snapshot())?;
+    peer.splice(&id, 5, 0, "short ")?;
+    let result = editor::handle(
+        &mut local,
+        &json!({
+            "op":"batchEdit", "id":id, "edits":[
+                {"start":2,"delete":0,"text":"\\emph{"},
+                {"start":10,"delete":0,"text":"}"}
+            ]
+        }),
+    )?;
+    let delta = decode(result["data"].as_str().unwrap())?;
+    assert_eq!(local.text(&id)?, "A \\emph{🧩 lemma}.");
+    assert_eq!(local.doc.get_changes(&Replica::hashes(&base)?).len(), 1);
+    let incoming = peer.delta(&base)?;
+    peer.receive(&delta)?;
+    local.receive(&incoming)?;
+    assert_eq!(peer.text(&id)?, "A \\emph{🧩 short lemma}.");
+    assert_eq!(peer.version(), local.version());
+    assert_eq!(peer.resolve(&id, &anchored)?, 17);
+    Ok(())
+}
+
+#[test]
+fn invalid_batches_cannot_apply_one_side_of_a_pair() -> Result<()> {
+    let mut doc = Replica::new();
+    let id = doc.new_text("fragment.tex", "🌱abc")?;
+    let base = doc.version();
+    for ranges in [
+        vec![(0, 0, "("), (1, 0, ")")],
+        vec![(0, 0, "("), (6, 0, ")")],
+        vec![(0, 3, "("), (2, 0, ")")],
+        vec![(0, 0, "("), (5, usize::MAX, ")")],
+        vec![(0, 0, "("), (5, 0, "\0")],
+    ] {
+        assert!(doc.splice_many(&id, &ranges).is_err());
+        assert_eq!(doc.version(), base);
+        assert_eq!(doc.text(&id)?, "🌱abc");
+    }
+    Ok(())
+}

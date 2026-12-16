@@ -95,6 +95,32 @@ struct VimText {
         }
         return point(at)
     }
+    /// One UTF-16 range per intersected line. Tabs and composed characters
+    /// stay intact. A short line is never padded or joined to the next one.
+    func block(from anchor: Int, through head: Int, tab: Int, toEnd: Bool = false, trim: Bool = false) -> [NSRange]
+    {
+        let a = column(anchor, tab: tab)
+        let z = column(head, tab: tab)
+        let left = toEnd ? a : min(a, z)
+        let right = toEnd ? Int.max : max(a, z)
+        var ranges = [NSRange]()
+        for line in min(row(anchor), row(head))...max(row(anchor), row(head)) {
+            var at = begin(line)
+            var col = 0
+            let stop = end(line)
+            var start: Int?
+            while at < stop && col <= right {
+                let width = text.character(at: at) == 9 ? tab - col % tab : 1
+                if start == nil && col + width > left { start = at }
+                at = next(at)
+                col += width
+            }
+            guard let start else { continue }
+            if trim { while at > start && isBlank(previous(at)) { at = previous(at) } }
+            if at > start { ranges.append(NSRange(location: start, length: at - start)) }
+        }
+        return ranges
+    }
     private func isBlank(_ n: Int) -> Bool {
         let code = text.character(at: n)
         return code == 32 || code == 9
@@ -217,6 +243,47 @@ struct VimText {
         return till ? (forward ? previous(at) : next(at)) : at
     }
 
+    private func proseObject(_ key: String, at n: Int, around: Bool, count: Int) -> NSRange? {
+        guard length > 0 else { return nil }
+        var first = row(n)
+        while first < lastRow && begin(first) == end(first) { first += 1 }
+        while first > 0 && begin(first - 1) < end(first - 1) { first -= 1 }
+        var last = first
+        while last < lastRow && begin(last + 1) < end(last + 1) { last += 1 }
+        if key == "p" {
+            for _ in 1..<count where last < lastRow {
+                while last < lastRow && begin(last + 1) == end(last + 1) { last += 1 }
+                while last < lastRow && begin(last + 1) < end(last + 1) { last += 1 }
+            }
+            if around { while last < lastRow && begin(last + 1) == end(last + 1) { last += 1 } }
+            return lineRange(first, last, includeBreak: around)
+        }
+        let limit = end(last)
+        var a = self.first(first)
+        var z = a
+        var left = count
+        while z < limit {
+            let c = character(z)
+            z = next(z)
+            if ![".", "!", "?"].contains(c) { continue }
+            while z < limit && ["\"", "'", "]", ")", "}"].contains(character(z)) { z = next(z) }
+            if z < limit && kind(z) != 0 { continue }
+            var after = z
+            while after < limit && kind(after) == 0 { after = next(after) }
+            if n < after || after == limit {
+                left -= 1
+                if left == 0 {
+                    if around { z = after }
+                    break
+                }
+            } else {
+                a = after
+            }
+            z = after
+        }
+        return z > a ? NSRange(location: a, length: z - a) : nil
+    }
+
     private static let pairs: [String: String] = ["(": ")", "[": "]", "{": "}", "<": ">"]
     private func escaped(_ n: Int) -> Bool {
         var i = n
@@ -238,25 +305,32 @@ struct VimText {
             }
         }
     }
-    func matchingPair(at n: Int) -> Int? {
-        var at = n
-        let stop = end(row(n))
-        while at < stop {
-            let key = character(at)
-            if !escaped(at) {
-                if let right = Self.pairs[key] { return match(at, open: key, close: right, forward: true) }
-                if let left = Self.pairs.first(where: { $0.value == key })?.key {
-                    return match(at, open: left, close: key, forward: false)
-                }
-            }
-            at = next(at)
-        }
-        return nil
+    func matchingPair(at n: Int, pairs: TeXPairs? = nil) -> Int? {
+        let index = pairs ?? TeXPairs(text as String)
+        return index.jump(at: n, before: end(row(n)))?.other(at: n).location
     }
     /// Inner and around objects include unescaped $…$ math as well as Vim's
     /// usual delimiters. Nested groups are resolved from the inside out.
-    func object(_ key: String, at n: Int, around: Bool, count: Int) -> NSRange? {
+    func object(_ key: String, at n: Int, around: Bool, count: Int, pairs: TeXPairs? = nil) -> NSRange? {
         if key == "w" || key == "W" { return wordObject(at: n, around: around, wide: key == "W", count: count) }
+        if key == "p" || key == "s" { return proseObject(key, at: n, around: around, count: count) }
+        if key == "t" {
+            guard let tag = VimSurround.tag(in: self, at: n, count: count) else { return nil }
+            return around ? NSUnionRange(tag.left, tag.right) : tag.inside
+        }
+        if key == "e" || key == "E" || key == "$" {
+            let matches = pairs ?? TeXPairs(text as String)
+            let pair: TeXPairs.Pair?
+            if key == "$" {
+                pair =
+                    matches.enclosing(.dollar, at: n, count: count)
+                    ?? matches.enclosing(.doubleDollar, at: n, count: count)
+            } else {
+                pair = matches.enclosing(.environment, at: n, count: count)
+            }
+            if let pair { return around ? pair.outside : pair.inside }
+            if key != "$" { return nil }
+        }
         let a: Int
         let b: Int
         if ["\"", "'", "`", "$"].contains(key) {
@@ -281,7 +355,7 @@ struct VimText {
             guard let found = pair else { return nil }
             (a, b) = found
         } else {
-            let alias = key == "b" ? "(" : key == "B" ? "{" : key
+            let alias = ["b": "(", "B": "{", "r": "[", "a": "<"][key] ?? key
             let open = Self.pairs.first(where: { $0.value == alias })?.key ?? alias
             guard let close = Self.pairs[open] else { return nil }
             var left = n

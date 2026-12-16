@@ -5,7 +5,7 @@ import SwiftUI
 enum NavigationPane { case files, search, git }
 enum WorkspaceMode { case split, source, paper }
 enum PresentedSheet: String, Identifiable {
-    case share, log, git, newFile, rename, delete, settings
+    case share, log, git, newFile, rename, delete, settings, marks
     var id: String { rawValue }
 }
 struct Peer: Identifiable, Equatable {
@@ -32,9 +32,11 @@ final class Project: ObservableObject {
     let root: URL
     let name: String
     let replica = Replica()
+    let undoPositions = UndoPositions()
     let service: ServiceClient
     let typesetter = Typesetter()
     let vimStatus = VimStatus()
+    private(set) lazy var vimMarks = VimMarks(defaults: defaults, projectKey: projectKey)
     let git: GitController
     let session = UUID().uuidString
     let key: String
@@ -466,6 +468,19 @@ final class Project: ObservableObject {
             editor?.display(id: activeID, text: activeText, selection: nil)
         }
     }
+    func applyEdits(_ edits: [SourceEdit], to file: String, fullText: String) throws {
+        guard activeID == file, active?.isSource == true else {
+            throw CosetError("The file changed during editing.")
+        }
+        let changes: [JSON] = edits.map {
+            ["start": $0.range.location, "delete": $0.range.length, "text": $0.text]
+        }
+        try change(["op": "batchEdit", "id": file, "edits": changes])
+        sources[file] = fullText
+        queueBuild()
+        scheduleIndex()
+        redrawPeers()
+    }
     func makeFile(_ path: String, text: String = "") throws {
         try validateName(path)
         guard text.utf8.count <= 4 * 1024 * 1024, !text.utf8.contains(0) else {
@@ -493,6 +508,7 @@ final class Project: ObservableObject {
         if activeID != id {
             editor?.vim.reset()
             if let editor, !activeID.isEmpty {
+                if editor.vim.enabled { vimMarks.set("\"", at: editor.selectedRange().location, in: self) }
                 savedPositions[activeID] = editor.selectedRange()
                 savedMarks[activeID] = replica.anchor(activeID, editor.selectedRange())
                 scrollPositions[activeID] = editor.visibleRect.origin

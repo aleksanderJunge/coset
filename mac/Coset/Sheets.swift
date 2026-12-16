@@ -12,6 +12,7 @@ struct SheetContent: View {
             case .git: GitReview(p: p, git: p.git)
             case .newFile, .rename, .delete: FileSheet(p: p, action: sheet)
             case .settings: SettingsSheet(p: p)
+            case .marks: VimMarksPanel(project: p, marks: p.vimMarks)
             }
             if !p.issue.isEmpty {
                 HStack {

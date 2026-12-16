@@ -26,7 +26,7 @@ struct VimBadge: View {
         switch status.mode {
         case .normal: return Paint.accent
         case .insert: return Paint.blue
-        case .visual, .visualLine: return Paint.purple
+        case .visual, .visualLine, .visualBlock: return Paint.purple
         }
     }
     var body: some View {

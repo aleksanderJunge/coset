@@ -16,7 +16,7 @@ swiftc "${common[@]}" mac/Coset/Git.swift tests/GitSmoke.swift -o .build/GitSmok
 .build/GitSmoke
 swiftc "${common[@]}" mac/Coset/{Typesetter,FastPreview}.swift tests/NativeSmoke.swift -o .build/NativeSmoke
 COSET_PROFILE="$PWD/mac/Resources/Typeset.sb" .build/NativeSmoke
-swiftc "${common[@]}" mac/Coset/{VimConfiguration,VimText}.swift tests/VimSmoke.swift -o .build/VimSmoke
+swiftc "${common[@]}" mac/Coset/{VimConfiguration,VimText,TeXPairs,SourceEdit,VimSurround}.swift tests/VimSmoke.swift -o .build/VimSmoke
 .build/VimSmoke
 scripts/qa.sh --integration
 python3 -B tests/updater.py

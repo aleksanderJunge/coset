@@ -39,7 +39,9 @@ Only the central service can connect collaborators. The previous invitation link
 
 ## Editor and preview
 
-Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Escape** to return to Normal mode. Add personal configuration files in **Settings → Configure Vim**. See [Vim mode](docs/Vim.md) for supported commands and an example vimrc.
+Hover over a `\begin{proof}` or `\end{proof}` command to highlight its partner. Moving the caret onto the command works too.
+
+Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Escape** to return to Normal mode. Use `%` to jump between matching commands, `ma` to mark a position and `ysiw)` to surround a word. Add personal configuration files in **Settings → Configure Vim**. See [Vim mode](docs/Vim.md) for smooth scrolling, marks, surround commands and an example vimrc.
 
 **Example Paper** opens a short chapter on cosets and index. In the live preview, Coset keeps the current page visible while rendering its replacement and batches rapid changes from coauthors.
 

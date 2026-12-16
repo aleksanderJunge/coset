@@ -168,6 +168,22 @@ struct Guide: View {
                 "Use ciw to replace a word or ci{ to change the contents of braces. Type / followed by text and Return to search. Press n or N to move through matches. Use u to undo your own edits and Control-R to redo."
             )
             block(
+                "Find the other end",
+                "Hover over \\begin{proof} or move the caret onto it to highlight both commands. This also works with Vim off. In Normal mode, press % to jump between the two ends. Use vie to select the contents or vae to include the commands."
+            )
+            block(
+                "Surround a passage",
+                "Type ysiw) to put parentheses around a word. Use cs)] to change them to brackets and ds] to remove them. Select lines with V, press S then l, type proof and press Return to wrap them in a proof environment. Use dsl to unwrap it."
+            )
+            block(
+                "Return to a line",
+                "Press ma to set a mark, 'a to jump to that line and `a to return to the exact character. Use mA for a mark you can visit from another file in the project. Type :marks to see your personal list."
+            )
+            block(
+                "Scroll through a proof",
+                "Control-D and Control-U move half a page. Press either key again to continue or reverse the scroll. Coset follows Reduce Motion in macOS. Use :set nosmoothscroll to turn animation off for this editor."
+            )
+            block(
                 "Save and typeset",
                 "Coset keeps saving automatically. Type :w to save now, :build to typeset from scratch or :q to close the paper."
             )

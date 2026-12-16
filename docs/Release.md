@@ -1,19 +1,18 @@
-Coset 0.3.0 fixes a folder service crash that could interrupt sync after another editor saved a long paper.
+Coset 0.4.0 highlights matching LaTeX commands. Hover over `\begin{proof}` or place the caret on it to see both ends of the proof. Matching works with Vim mode on or off.
 
-### Updating a shared paper
+### Try it in Vim mode
 
-1. Choose **Coset → Check for Updates** on each Mac. If 0.2.0 reports **Needs attention** and blocks the restart, close just the paper and run the update from Projects.
-2. Reopen the same project in its existing folder. Coset retries queued edits and merges changes made by other writers while you were away. Wait for **Up to date**.
-3. If another editor still has an older copy open, compare or reload the file from disk before saving again.
+Choose **Edit → Vim Mode**. Open **Example Paper** and try the first proof in `main.tex`.
 
-Keep your current folder and local history. Your collaborators can continue writing during the update. Each Mac can update independently.
+- Press `%` to jump between matching commands. Use `vie` to select the body of an environment or `vae` to include both commands.
+- Scroll smoothly with **Control-D** and **Control-U**. Coset respects Reduce Motion. Use `:set nosmoothscroll` for instant scrolling.
+- Press `ma` to mark a position and `'a` to return to its line. Uppercase marks such as `mA` work across files in a project. Type `:marks` to see your marks. They stay on your Mac and follow edits by coauthors.
+- Type `ysiw)` to wrap a word in parentheses, `cs)]` to change them to brackets and `ds]` to remove them. To turn selected lines into a proof, press `S` then `l`, type `proof` and press Return.
 
-### Also in this release
+Surround edits preserve the text between the delimiters. Undo checks both ends before changing them, so a coauthor’s edits inside a passage survive. See the [Vim guide](https://github.com/petitnau/coset/blob/v0.4.0/docs/Vim.md) for block selections, Insert mode and personal templates.
 
-- The PDF stays visible while a replacement renders. Coauthor edits arriving in quick succession share a preview refresh.
-- **Edit → Vim Mode** adds optional modal editing. In **Settings → Configure Vim**, add personal configuration files and switch them on or off independently.
-- **Example Paper** opens a short chapter on cosets and index with proofs, a permutation diagram, exercises and a BibTeX reference.
+### Updating
 
-### Mac preview
+Choose **Coset → Check for Updates** and reopen the same project folder. Each Mac can update independently.
 
-For a fresh install, download **Coset-macOS.zip** for Apple silicon or Intel, macOS 14 or later. Drag the unzipped app to Applications. Install MacTeX for typesetting. The Sparkle feed and archive are signed. The app has an ad hoc signature and lacks Apple notarization, so macOS may block a fresh download. Keep independent backups of important work.
+For a fresh install, download **Coset-macOS.zip**, unzip it and drag Coset into Applications. Requires macOS 14 or later on Apple silicon or Intel. Install MacTeX for typesetting. The Sparkle feed and archive are signed. The app has an ad hoc signature and lacks Apple notarization, so macOS may block a fresh download. Keep independent backups of important work.
