@@ -8,6 +8,8 @@ Write a paper with coauthors in a native Mac editor. The project lives in an ord
 
 **Early preview for macOS 14 or newer** on Apple silicon and Intel. This build has an ad hoc code signature. It lacks Apple Developer ID signing and notarization, so macOS may block the downloaded app. You can also build from source. Use a copy of your work, keep independent backups and invite only trusted collaborators.
 
+Unzip the download and use Finder to drag **Coset** into **Applications** before you open it. If you already opened it from Downloads, quit Coset first. Launch the copy in Applications so the updater can replace it.
+
 ![Coset project selector with three sample papers](docs/Projects.png)
 
 ## Start a paper
@@ -56,5 +58,7 @@ The integration tests use temporary projects and loopback networking. Native PDF
 ## Updates
 
 The Mac release checks for updates on launch and periodically through [the signed Sparkle feed](https://github.com/petitnau/coset/releases/latest/download/appcast.xml). It announces new versions, downloads automatically and installs on quit by default. Change these options in Settings or use **Coset → Check for Updates**.
+
+If Coset says it can’t update from its current location, macOS may be running a temporary read-only copy. Quit with **⌘Q**, move Coset to Applications in Finder if needed, and reopen it there. If a release was just published and Coset still says you’re up to date, wait a minute and check again. The feed can briefly return the previous release.
 
 The [aH mark](brand/Design.md) comes from a left coset in group theory. The curve of the italic *a* forms the crossbar of *H*. See the [third-party notices](docs/ThirdParty.txt) for Rust dependencies. The Mac app includes Sparkle’s license in its resources.

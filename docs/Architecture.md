@@ -63,5 +63,7 @@ The [build script](../scripts/build.sh) produces separate local, test and distri
 3. Run `scripts/build.sh --release` and `scripts/package.sh`. The latter signs the feed and archive, verifies both against the public key in the bundle and verifies an extracted copy of the app.
 4. Push the reviewed commit and matching `vX.Y.Z` tag. Attach `dist/Coset-macOS.zip`, `dist/appcast.xml` and `dist/SHA256SUMS` to the same GitHub release. The feed points to the versioned archive. Mark the release as latest so the stable feed URL resolves.
 5. Download the public assets, compare checksums and verify signatures. Keep previously published versioned archives intact.
+6. Check the URL that installed apps actually use. Run `curl -fsSL https://github.com/petitnau/coset/releases/latest/download/appcast.xml | cmp - dist/appcast.xml` and confirm it exits successfully. The latest redirect can briefly lag behind the versioned download. If the bytes differ, retry and inspect the release marked latest.
+7. Test a writable copy of the previous release with **Coset → Check for Updates**. Verify that quitting installs the new version, then reopen it and confirm the same menu reports the current version. Use a test Mac or a separate macOS login to keep the test independent of a writing session.
 
 Sparkle signing protects the update path. The current Mac preview uses an ad hoc application signature and is not notarized.
