@@ -46,6 +46,8 @@ Alternate edits and fork records travel as encrypted blobs. A version prefix and
 
 Each folder has one upload queue. Inactive edits are saved before acknowledgement and stay out of the editor and disk projection. A connection-local SQLite view selects the inherited changes and the branch’s own edits. File History, Project History and blame read this view. A missing base packet, unsatisfied dependency or unavailable asset stops activation. The active branch has its own checkpoint and edit outbox. Presence on alternate branches includes the branch ID. Older clients ignore its unfamiliar envelope.
 
+On the first visit to a branch, the [store](../sync/src/store.rs) can start from the main checkpoint if both drafts contain exactly the same local event IDs through that checkpoint. The two-way comparison excludes later edits on main and catches branch-only changes already covered by the global sequence number. Otherwise the loader replays the selected history from the beginning. It verifies each record’s digest and batches ordinary edits using the same dependency checks as File History. After a successful switch, the service caches the complete snapshot it sends the editor. The original journal stays intact.
+
 Read `status.live` from the initial `hello` or a status response. It contains `id`, `name` and the `branches` array. Put the **current** `branchID` on document, history, presence and switching requests. Omitting it selects the original draft and fails on an alternate branch. Give `switchBranch` the **destination** in `to`. On success, the reply’s `result` is a new `hello`. Replace the editor replica, clear outstanding input from the old branch, and use the new `state` directory for queued edits. `projectState` is the project-wide directory for recovery copies. A folder switch requires a single connected client.
 
 ```json
@@ -209,7 +211,7 @@ The editor keeps each unacknowledged change in a private per-branch `Outbox` und
 
 A disk save is relative to the heads that produced the last projected bytes. Imports use a fresh Automerge actor on a fork. For an older projection, the fork is isolated to those heads while computing the edit. The exported delta excludes all changes already held by the service, including concurrent changes hidden by isolation. The service forwards the journaled bytes to its attached editors. An external program that overwrites a newer version from an older buffer can still undo new work. Compare or reload first.
 
-Version 0.5 retains existing changes and negotiates optional receipt metadata with the server. New local tables are additive. If an older background service is running, the editor requests a graceful local shutdown once and reconnects to a service advertising `diskVersion` 7 before sending its journal. Each writer needs the new service on their own Mac to get external save review and author labels.
+Version 0.5 retains existing changes and negotiates optional receipt metadata with the server. New local tables are additive. If an older background service is running, the editor requests a graceful local shutdown once and reconnects before sending its journal. Service `diskVersion` 8 adds batched branch loading and caches completed switches. Each writer gets these improvements by updating their own Mac.
 
 ## Mac releases
 
@@ -227,7 +229,7 @@ The [build script](../scripts/build.sh) produces separate local, test and distri
 
 The [updater test](../tests/updater.py) rejects a changed feed before downloading an archive. It also rejects a modified archive and then installs the intact update on quit. It uses a temporary app and signing key.
 
-For the ad hoc preview, run the [full app trial](../tests/release_upgrade.py) after building a candidate with a higher build number. For example, to test an upgrade from 0.7.0, use `python3 -B tests/release_upgrade.py dist/0.7.0 .build/Release/Coset.app`. The previous release directory must contain the signed `appcast.xml` and `Coset-macOS.zip`.
+For the ad hoc preview, run the [full app trial](../tests/release_upgrade.py) after building a candidate with a higher build number. For example, to test an upgrade from 0.8.0, use `python3 -B tests/release_upgrade.py dist/0.8.0 .build/Release/Coset.app`. The previous release directory must contain the signed `appcast.xml` and `Coset-macOS.zip`.
 
 The trial verifies the previous release against the project's Sparkle public key. It gives temporary app copies a unique bundle identifier, a disposable update key and a feed on this Mac. It launches the example paper, checks installation on normal quit, then repeats the upgrade with a higher version number on the same candidate. A final launch checks for a redundant download. It compares the installed files and the paper and checks the local project database. It leaves the original apps untouched. The release key, GitHub redirects, first-download checks and Keychain prompts need separate verification.
 

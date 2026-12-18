@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Live drafts share one encrypted project, never a working tree or HEAD."""
 import os
+import sqlite3
+from base64 import urlsafe_b64decode
+from contextlib import closing
 from pathlib import Path
 
 from checkout import git
@@ -31,8 +34,17 @@ class Writer:
 
     def choose(self, name):
         target = self.branches()[name]["id"]
-        self.request("switchBranch", to=target)
+        hello = self.request("switchBranch", to=target)
         assert self.active == target
+        # A long-lived helper can switch back before either editor closes.
+        # The target should already have the exact snapshot the editor saw.
+        path = Path(hello["projectState"]) / "replica.sqlite"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            if target:
+                cached = db.execute("SELECT seq,data FROM live_snapshots WHERE branch=?", (target,))
+            else:
+                cached = db.execute("SELECT seq,data FROM snapshot WHERE id=1")
+            assert cached.fetchone() == (hello["status"]["seq"], urlsafe_b64decode(hello["data"] + "=="))
 
 
 def repository(a, initial="main"):

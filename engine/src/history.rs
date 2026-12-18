@@ -117,6 +117,12 @@ impl TextEdit {
 }
 
 impl Replica {
+    /// Replay one bounded page of the local journal. Use the same causal
+    /// checks and fallback as history, without computing file markers.
+    pub fn replay_journal(&mut self, records: &[Vec<u8>]) -> Result<()> {
+        self.replay_versions(records).map(drop)
+    }
+
     /// Return the exact state after each record, including concurrent edits.
     /// Use the normal loader for snapshots, bundles and out-of-order changes.
     /// Those can release queued dependencies as a side effect of one event.

@@ -240,7 +240,7 @@ final class Project: ObservableObject {
         if switchPending { return "Finish branch switch" }
         if checkoutBlocked { return "Waiting for Git" }
         if !syncError.isEmpty { return isConnected ? "Folder sync issue" : "Reconnecting…" }
-        if !isConnected { return "Connecting…" }
+        if !isConnected { return ready ? "Reconnecting…" : "Opening project…" }
         if !reviews.isEmpty { return "Review external save" }
         if dirty { return "Saving…" }
         if !shared { return "Saved on Mac" }

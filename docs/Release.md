@@ -1,16 +1,12 @@
-Coset 0.8.0 helps you find the right theorem, cite a paper and complete LaTeX commands as you write.
+Coset 0.8.1 fixes a long wait when opening a live branch with thousands of edits. In 0.8.0, reopening the project during a switch could leave an empty editor showing “Connecting…” for several minutes.
 
-### Find a result or citation
+### Faster branch switching
 
-- Type `\ref{` and part of a label, title or statement. Choose **+ Add label…** for a result that needs a label. Coset inserts the label and reference together, even across files.
-- Type `\cite{` and search linked BibTeX files by author, title, year or key. In **Example Paper**, try `\cite{Judson`.
-- Press **Tab** to insert a result. **Go to Definition** (⌃⌘J) opens the statement or bibliography entry. **Go Back** (⌘[) returns to your sentence. These searches work offline, even before the first PDF.
+- On the first visit to a branch, Coset reuses saved work from the original draft wherever the two histories match. It loads the remaining edits in groups.
+- After each switch, Coset saves a local snapshot of the draft so it can reopen quickly. All individual revisions remain in File History.
+- The editor now tells you when it’s opening the local copy. The PDF pane waits for the project to open before prompting you to choose a document.
 
-### Complete commands and environments
-
-Coset suggests commands from your paper and installed MacTeX packages. Type `\beg` on a blank line, press **Tab** and choose an environment to insert both ends. In a fraction, Tab moves from the numerator to the denominator and then out.
-
-Change `proof` in `\begin{proof}` and the matching `\end{proof}` follows in the same file. This also works with Vim’s `ciw`. In Suggesting, review both name changes together. You can turn off linked names and automatic command suggestions independently in **Settings**.
+Coauthors can update independently. Switching branches affects only your local folder.
 
 ### Update Coset
 

@@ -115,14 +115,14 @@ struct Agent {
     last_activity: Instant,
 }
 impl Agent {
-    fn hello(&mut self) -> Value {
-        json!({"type":"hello","version":1,"data":encode(&self.folder.doc.snapshot()),
+    fn hello(&self, snapshot: &[u8]) -> Value {
+        json!({"type":"hello","version":1,"data":encode(snapshot),
                 "root":self.folder.root,"state":self.folder.draft_state(),
                 "projectState":self.folder.home,"status":self.status()})
     }
 
     fn status(&self) -> Value {
-        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(&self.folder.store),"diskVersion":7,
+        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(&self.folder.store),"diskVersion":8,
                "live":self.folder.store.branch_status().ok(),
                "switchPending":self.folder.switch_pending().unwrap_or(true),
                "disk":if self.alert.is_some(){"attention"}else if self.disk_pending.is_some(){"writing"}else{"saved"},
@@ -530,7 +530,21 @@ impl Agent {
             return Err(error);
         }
         self.history = crate::history::Reader::default();
-        self.last_checkpoint = self.folder.store.latest().unwrap_or_default();
+        // The switch has already committed. Cache the exact snapshot sent
+        // to the editor so returning to this branch needs only its new edits.
+        // A cache write failure must not turn a completed switch into an error.
+        let snapshot = self.folder.doc.snapshot();
+        self.last_checkpoint = if self.folder.doc.missing_dependencies() {
+            0
+        } else {
+            self.folder
+                .store
+                .save_checkpoint(&snapshot)
+                .unwrap_or_else(|e| {
+                    eprintln!("Could not cache local branch after switching: {e}");
+                    0
+                })
+        };
         self.reviews.clear();
         self.alert = None;
         self.checkout_blocked = false;
@@ -538,7 +552,7 @@ impl Agent {
         // The reply carries a new snapshot. Never multicast a delta between
         // branches, even if they happen to have identical current contents.
         self.mark_dirty();
-        Ok(self.hello())
+        Ok(self.hello(&snapshot))
     }
 
     async fn command(&mut self, from: &str, v: &Value) -> Result<Value> {
@@ -644,7 +658,8 @@ impl Agent {
         self.last_activity = Instant::now();
         match req {
             Request::Attach(id, tx) => {
-                let hello = self.hello();
+                let snapshot = self.folder.doc.snapshot();
+                let hello = self.hello(&snapshot);
                 let _ = tx.try_send(Arc::new(hello.to_string()));
                 self.clients.insert(id, tx);
             }

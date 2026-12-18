@@ -251,23 +251,46 @@ impl Store {
         tx.commit()?;
         Ok(inserted)
     }
-    pub fn load(&self) -> Result<Replica> {
-        let checkpoint: Option<(i64, Vec<u8>)> = if self.1.is_empty() {
-            self.0
+    fn load_checkpoint(&self) -> Result<Option<(i64, Vec<u8>)>> {
+        if self.1.is_empty() {
+            return Ok(self
+                .0
                 .query_row("SELECT seq,data FROM snapshot WHERE id=1", [], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })
-                .optional()?
-        } else {
-            self.0
-                .query_row(
-                    "SELECT seq,data FROM live_snapshots WHERE branch=?",
-                    [&self.1],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-        };
-        let (seq, mut doc) = match checkpoint {
+                .optional()?);
+        }
+        let own = self
+            .0
+            .query_row(
+                "SELECT seq,data FROM live_snapshots WHERE branch=?",
+                [&self.1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if own.is_some() {
+            return Ok(own);
+        }
+        // A newly downloaded branch can share thousands of edits with main.
+        // Sequence numbers are global, including inactive drafts. The prefix
+        // must match in BOTH directions: never leak newer main edits into a
+        // fork or skip branch edits that arrived before the checkpoint.
+        Ok(self
+            .0
+            .query_row(
+                "SELECT s.seq,s.data FROM snapshot s WHERE s.id=1
+             AND NOT EXISTS (SELECT seq FROM events WHERE kind=1 AND seq<=s.seq
+                             EXCEPT SELECT seq FROM live_events WHERE seq<=s.seq)
+             AND NOT EXISTS (SELECT seq FROM live_events WHERE seq<=s.seq
+                             EXCEPT SELECT seq FROM events WHERE kind=1 AND seq<=s.seq)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn load(&self) -> Result<Replica> {
+        let (seq, mut doc) = match self.load_checkpoint()? {
             Some((seq, data)) => (
                 seq,
                 Replica::load(&data).context("Corrupt local checkpoint")?,
@@ -276,30 +299,141 @@ impl Store {
         };
         let mut stmt = self
             .0
-            .prepare("SELECT data FROM live_events WHERE seq>? ORDER BY seq")?;
-        let iter = stmt.query_map([seq], |r| r.get::<_, Vec<u8>>(0))?;
-        for bytes in iter {
-            doc.receive(&bytes?)
-                .context("Cannot replay local changes")?;
+            .prepare("SELECT data,hash FROM live_events WHERE seq>? ORDER BY seq")?;
+        let mut rows = stmt.query([seq])?;
+        let mut page = Vec::new();
+        let mut size = 0;
+        while let Some(row) = rows.next()? {
+            let data: Vec<u8> = row.get(0)?;
+            ensure!(
+                digest(&data) == row.get_ref(1)?.as_str()?,
+                "A saved change failed its integrity check. Keep a copy of the project and its local history."
+            );
+            size += data.len();
+            page.push(data);
+            if page.len() >= 1024 || size >= 4 * 1024 * 1024 {
+                doc.replay_journal(&page)
+                    .context("Cannot replay local changes")?;
+                page.clear();
+                size = 0;
+            }
         }
+        doc.replay_journal(&page)
+            .context("Cannot replay local changes")?;
         Ok(doc)
     }
     pub fn checkpoint(&self, doc: &mut Replica) -> Result<()> {
         if doc.missing_dependencies() {
             return Ok(());
         }
+        self.save_checkpoint(&doc.snapshot()).map(drop)
+    }
+
+    pub(crate) fn save_checkpoint(&self, snapshot: &[u8]) -> Result<i64> {
         let seq = self.latest()?;
         if !self.1.is_empty() {
             self.0.execute(
                 "INSERT OR REPLACE INTO live_snapshots(branch,seq,data) VALUES(?,?,?)",
-                params![self.1, seq, doc.snapshot()],
+                params![self.1, seq, snapshot],
             )?;
-            return Ok(());
+            return Ok(seq);
         }
         self.0.execute(
             "INSERT OR REPLACE INTO snapshot(id,seq,data) VALUES(1,?,?)",
-            params![seq, doc.snapshot()],
+            params![seq, snapshot],
         )?;
+        Ok(seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn a_fork_reuses_only_an_identical_main_prefix() -> Result<()> {
+        let home = tempdir()?;
+        let mut store = Store::open(home.path())?;
+        let mut main = Replica::new();
+        let id = main.new_text("main.tex", "A")?;
+        store.append(CHANGE, &main.snapshot(), None)?;
+        store.checkpoint(&mut main)?;
+        let mut proof = main.fork();
+        let start = proof.version();
+        let fork = store.fork_for("proof", None)?;
+        store.publish_fork(&fork)?;
+        store.select_branch(&fork.branch.id)?;
+        assert_eq!(store.load_checkpoint()?.unwrap().0, 1);
+        proof.splice(&id, 1, 0, "B")?;
+        store.append(CHANGE, &proof.delta(&start)?, None)?;
+        assert_eq!(store.load()?.version(), proof.version());
+
+        // The global checkpoint sequence can cover events from an inactive
+        // branch that are absent from the checkpoint's actual document.
+        store.select_branch("")?;
+        store.checkpoint(&mut main)?;
+        store.select_branch(&fork.branch.id)?;
+        assert!(store.load_checkpoint()?.is_none());
+        assert_eq!(store.load()?.text(&id)?, "AB");
+        let nested = store.fork_for("nested", None)?;
+        store.publish_fork(&nested)?;
+        store.select_branch(&nested.branch.id)?;
+        assert!(store.load_checkpoint()?.is_none());
+        assert_eq!(store.load()?.version(), proof.version());
+        store.checkpoint(&mut proof)?;
+        assert!(store.load_checkpoint()?.is_some());
+
+        // In the other direction, main can have advanced without the fork.
+        store.select_branch("")?;
+        let sibling = store.fork_for("sibling", None)?;
+        store.publish_fork(&sibling)?;
+        main.splice(&id, 1, 0, "C")?;
+        store.append(CHANGE, &main.delta(&start)?, None)?;
+        store.checkpoint(&mut main)?;
+        store.select_branch(&sibling.branch.id)?;
+        assert!(store.load_checkpoint()?.is_none());
+        assert_eq!(store.load()?.text(&id)?, "A");
+        store.select_branch(&nested.branch.id)?;
+        assert_eq!(store.load()?.text(&id)?, "AB");
+        store.select_branch("")?;
+        assert_eq!(store.load()?.text(&id)?, "AC");
+        Ok(())
+    }
+
+    #[test]
+    fn replay_crosses_pages_and_preserves_out_of_order_dependencies() -> Result<()> {
+        let home = tempdir()?;
+        let store = Store::open(home.path())?;
+        let mut doc = Replica::new();
+        let id = doc.new_text("main.tex", "π")?;
+        store.append(CHANGE, &doc.snapshot(), None)?;
+        for i in 1..1023 {
+            let before = doc.version();
+            doc.splice(&id, i, 0, "x")?;
+            store.append(CHANGE, &doc.delta(&before)?, None)?;
+        }
+        let before = doc.version();
+        doc.splice(&id, 0, 0, "α")?;
+        let earlier = doc.delta(&before)?;
+        let before = doc.version();
+        doc.splice(&id, 0, 0, "β")?;
+        store.append(CHANGE, &doc.delta(&before)?, None)?;
+        assert!(store.load()?.missing_dependencies());
+        store.append(CHANGE, &earlier, None)?;
+        let mut loaded = store.load()?;
+        assert!(!loaded.missing_dependencies());
+        assert_eq!(loaded.version(), doc.version());
+        assert_eq!(loaded.text(&id)?, doc.text(&id)?);
+        store
+            .0
+            .execute("UPDATE events SET data=x'00' WHERE seq=512", [])?;
+        assert!(store
+            .load()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("integrity"));
         Ok(())
     }
 }

@@ -144,7 +144,13 @@ struct SourcePane: View {
                     Paint.paper
                     if !p.ready {
                         if p.syncError.isEmpty {
-                            ProgressView().controlSize(.small)
+                            VStack(spacing: 12) {
+                                ProgressView().controlSize(.small)
+                                Text("Opening the local copy of \(p.name)…")
+                                    .font(.system(size: 12)).foregroundStyle(Paint.faint)
+                                    .lineLimit(2).multilineTextAlignment(.center)
+                            }
+                            .padding(20)
                         } else {
                             EmptyViewMessage(
                                 symbol: "exclamationmark.triangle", title: "Opening project", detail: p.syncError)
@@ -288,7 +294,7 @@ struct PreviewPane: View {
             Rule()
             ZStack(alignment: .top) {
                 PaperPreview(project: p)
-                if p.lastPDF == nil {
+                if p.ready && p.lastPDF == nil {
                     if p.building {
                         VStack(spacing: 12) {
                             ProgressView().controlSize(.small)

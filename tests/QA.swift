@@ -906,7 +906,7 @@ extension QA {
                     && (try? String(contentsOf: peerPaper, encoding: .utf8)) == expected
             }
             try require(reopened.issue.isEmpty && reopened.syncError.isEmpty, "Unexpected issue during recovery")
-            try require(reopened.status.int("diskVersion") == 7, "The new agent did not take over")
+            try require(reopened.status.int("diskVersion") == 8, "The new agent did not take over")
             if pass == 1, let previousPID {
                 try require(reopened.status.int("pid") != previousPID, "Still using the old folder service")
                 output("PASS  New Mac editor replaced an active 0.4 agent and replayed its queued edits")
