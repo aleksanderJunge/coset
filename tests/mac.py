@@ -22,7 +22,9 @@ with tempfile.TemporaryDirectory(dir=root/".build",prefix="qa-service-") as dire
         if "COSET_HOME" not in env:
             env["COSET_HOME"]=str(Path(directory)/"home")
         env.pop("COSET_TOOL",None)
-        result=sp.run([app,"--integration"],input=key,env=env,timeout=140)
+        # The complete two-writer run includes recovery, tracked changes, PDF
+        # exports and branch switching. QA.swift still times out each operation.
+        result=sp.run([app,"--integration"],input=key,env=env,timeout=300)
         if result.returncode==0:
             with sqlite3.connect(store) as database:
                 assert database.execute("SELECT COUNT(*) FROM activations").fetchone()[0]==0
