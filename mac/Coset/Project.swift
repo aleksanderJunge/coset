@@ -6,7 +6,7 @@ import SwiftUI
 enum NavigationPane { case files, search, git }
 enum WorkspaceMode { case split, source, paper }
 enum PresentedSheet: String, Identifiable {
-    case share, log, git, branches, newFile, rename, delete, settings, marks, history, projectHistory
+    case share, log, git, branches, newFile, rename, delete, settings, marks, history, projectHistory, addLabel
     var id: String { rawValue }
 }
 struct Peer: Identifiable, Equatable {
@@ -40,6 +40,7 @@ final class Project: ObservableObject {
         return Typesetter(pageEngine: worker, assetDigest: { $0.cosetHash })
     }
     private(set) var typesetter = Project.makeTypesetter()
+    let references = ReferenceNavigation()
     let vimStatus = VimStatus()
     private(set) lazy var vimMarks = VimMarks(defaults: defaults, projectKey: draftKey)
     let git: GitController
@@ -142,11 +143,16 @@ final class Project: ObservableObject {
         }
     }
     @Published var pane: NavigationPane = .files
-    @Published var layout: WorkspaceMode = .split
+    @Published var layout: WorkspaceMode = .split {
+        didSet { if layout != oldValue { references.dismiss() } }
+    }
     private(set) var historyBrowser: FileHistory?
     private(set) var timeline: ProjectTimeline?
+    var labelDraft: ReferenceLabelDraft?
     @Published var sheet: PresentedSheet? {
         didSet {
+            if sheet != nil { references.dismiss() }
+            if sheet != .addLabel { labelDraft = nil }
             if sheet != .history { historyBrowser = nil }
             if sheet != .projectHistory { timeline = nil }
         }
@@ -182,6 +188,8 @@ final class Project: ObservableObject {
     @Published var matches = [Location]()
     @Published var lineNumbers = true
     @Published var softWrap = true
+    @Published var linkEnvironments = true
+    @Published var automaticCommands = true
     @Published var assetRevision = 0
     @Published var joinInProgress = false
     @Published private(set) var switchingBranch = false
@@ -259,6 +267,8 @@ final class Project: ObservableObject {
         if let n = defaults.object(forKey: "editor.fontSize") as? Double { fontSize = n }
         lineNumbers = defaults.object(forKey: "editor.lines") as? Bool ?? true
         softWrap = defaults.object(forKey: "editor.wrap") as? Bool ?? true
+        linkEnvironments = defaults.object(forKey: "editor.linkEnvironments") as? Bool ?? true
+        automaticCommands = defaults.object(forKey: "editor.automaticCommands") as? Bool ?? true
         suggesting = defaults.bool(forKey: projectKey + ".suggesting")
         live = defaults.object(forKey: projectKey + ".live") as? Bool ?? true
         service.received = { [weak self] v in self?.receive(v) }
@@ -294,6 +304,7 @@ final class Project: ObservableObject {
         heartbeat = nil
         typesetWork?.cancel()
         cancelIndex()
+        references.reset()
         gitRefresh?.cancel()
         deferredWork?.cancel()
         histories.values.forEach { $0.removeAllActions() }
@@ -445,10 +456,18 @@ final class Project: ObservableObject {
     private func applyIncoming(_ events: [JSON]) throws {
         editor?.vim.flushMapping()
         let selected = editor?.selectedRange() ?? NSRange(location: 0, length: 0)
-        let saved = anchor(activeID, selected)
+        // Automerge's end cursor follows the end of the file. Preserve
+        // this position directly instead of scanning a large bibliography
+        // for its UTF-16 length twice for every incoming keystroke. A caret
+        // in a suggestion still needs its relative position in that draft.
+        let followsEnd =
+            selected.length == 0 && editor?.fileID == activeID
+            && editor?.textStorage?.length == selected.location && activeReview == nil
+            && sources[activeID]?.utf16.count == selected.location
+        let saved = followsEnd ? nil : anchor(activeID, selected)
         var changed = false
         for e in events { if try replica.receive(e.str("data")) { changed = true } }
-        if changed { try refresh(anchored: saved, incoming: true) }
+        if changed { try refresh(anchored: saved, incoming: true, followsEnd: followsEnd) }
     }
     private func replayLocal(_ dir: URL) throws {
         try FileManager.default.createDirectory(
@@ -530,10 +549,14 @@ final class Project: ObservableObject {
         return result
     }
 
-    func refresh(selection: NSRange? = nil, anchored: AnchorPair? = nil, incoming: Bool = false) throws {
+    func refresh(
+        selection: NSRange? = nil, anchored: AnchorPair? = nil, incoming: Bool = false, followsEnd: Bool = false
+    ) throws {
         let priorInput = visibleSources
         let hadDrafts = !reviewTexts.isEmpty
-        let saved = anchored ?? (selection == nil ? editor.flatMap { anchor(activeID, $0.selectedRange()) } : nil)
+        let saved =
+            anchored
+            ?? (selection == nil && !followsEnd ? editor.flatMap { anchor(activeID, $0.selectedRange()) } : nil)
         let newFiles = try replica.entries(rules: status.str("rules"))
         let old = files
         if newFiles != files { files = newFiles }
@@ -569,8 +592,10 @@ final class Project: ObservableObject {
                 editor?.display(id: "", text: "", selection: nil)
             }
         } else {
+            let approved =
+                followsEnd ? sources[activeID].map { NSRange(location: $0.utf16.count, length: 0) } : selection
             let mapped =
-                selection.map { activeReview?.range($0, toOriginal: false) ?? $0 } ?? resolve(activeID, saved)
+                approved.map { activeReview?.range($0, toOriginal: false) ?? $0 } ?? resolve(activeID, saved)
             editor?
                 .display(id: activeID, text: activeText, selection: mapped, selectEvenIfUnchanged: selection != nil)
         }
@@ -660,6 +685,30 @@ final class Project: ObservableObject {
         }
     }
 
+    /// One local journal record and one editor refresh for a reference
+    /// and its definition. File IDs align with commands and the returned
+    /// thread IDs, including on undo and redo in a different review view.
+    @discardableResult
+    func writeReference(_ files: [String], commands: [JSON], tracked: Bool, cursor: AnchorPair?) throws -> [String]
+    {
+        guard files.count == commands.count, !files.isEmpty, !switchingBranch, !checkoutBlocked,
+            files.allSatisfy({ file($0)?.isTeX == true })
+        else {
+            throw CosetError("The reference or target file is no longer available.")
+        }
+        let now = Int(Date().timeIntervalSince1970 * 1000)
+        var groups = [JSON]()
+        var i = 0
+        while i < files.count {
+            let start = i
+            repeat { i += 1 } while i < files.count && files[i] == files[start]
+            groups.append(["id": files[start], "edits": Array(commands[start..<i]), "time": now])
+        }
+        let response = try changeResult(["op": tracked ? "trackFiles" : "editFiles", "files": groups])
+        try refresh(anchored: cursor)
+        return response["threads"] as? [String] ?? []
+    }
+
     func changePreviewSource() {
         updateIndex()
         // An export fallback or a late result must never cross from the
@@ -726,6 +775,7 @@ final class Project: ObservableObject {
         guard file.isTeX else { return }
         resetPages()
         masterID = file.id
+        updateIndex()
         defaults.set(file.path, forKey: draftKey + ".master")
         lastPDF = nil
         verifiedPDF = nil
@@ -851,6 +901,7 @@ extension Project {
         }
         editor?.vim.reset()
         flushDeferred()
+        references.dismiss()
         switchingBranch = true
         editor?.isEditable = false
         issue = ""
@@ -910,6 +961,7 @@ extension Project {
         deferredWork = nil
         deferred.removeAll()
         cancelIndex()
+        references.reset()
         gitRefresh?.cancel()
         cancelBuildTimer()
         buildSerial += 1
@@ -1180,6 +1232,7 @@ extension Project {
         buildSerial += 1
         let serial = buildSerial
         let containsDrafts = showingProposals
+        let sourceRevision = indexRevision
         typesetter.submit(input, focus: typesetFocus) { [weak self] result in
             guard let self, !self.closed, self.master?.path == input.master else { return }
             if serial == self.buildSerial { self.building = false }
@@ -1203,7 +1256,14 @@ extension Project {
                 }
                 // A failed future export of approved text must never use
                 // a PDF containing suggestions that were later rejected.
-                if !result.accelerated && !containsDrafts { self.verifiedPDF = pdf }
+                if !result.accelerated && !containsDrafts {
+                    self.verifiedPDF = pdf
+                    if serial == self.buildSerial, sourceRevision == self.indexRevision,
+                        let packages = result.installedPackages
+                    {
+                        self.references.compiled(with: packages)
+                    }
+                }
                 self.latestApplied = serial
             } else if version == self.pageVersion {
                 self.paper?.surface.clear()
@@ -1314,6 +1374,7 @@ extension Project {
     private func updateIndex() { scheduleIndex(after: 0) }
     private func scheduleIndex(after delay: TimeInterval = 0.19) {
         cancelIndex()
+        references.invalidate(self, after: delay)
         let revision = indexRevision
         let text = activeText
         let snapshot = visibleSources

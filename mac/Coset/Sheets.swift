@@ -7,6 +7,8 @@ struct SheetContent: View {
     var body: some View {
         VStack(spacing: 0) {
             switch sheet {
+            case .addLabel:
+                if let draft = p.labelDraft { ReferenceLabelSheet(p: p, draft: draft) }
             case .share: SharePanel(p: p)
             case .log: BuildLog(p: p)
             case .git: GitReview(p: p, git: p.git)
@@ -160,7 +162,7 @@ struct BuildLog: View {
 struct SettingsSheet: View {
     @ObservedObject var p: Project
     var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(alignment: .leading, spacing: 12) {
             PanelHeading(icon: "gearshape", title: "Settings", detail: p.name)
             Rule()
             Subheading("Editor")
@@ -175,6 +177,14 @@ struct SettingsSheet: View {
                 .onChange(of: p.lineNumbers) { _, v in p.defaults.set(v, forKey: "editor.lines") }
             Toggle("Wrap long lines", isOn: $p.softWrap)
                 .onChange(of: p.softWrap) { _, v in p.defaults.set(v, forKey: "editor.wrap") }
+            Toggle("Suggest commands and environments as I type", isOn: $p.automaticCommands)
+                .help(
+                    "Use Edit → Complete (⌃⌥Space) any time. References and citations still appear automatically."
+                )
+                .onChange(of: p.automaticCommands) { _, v in p.defaults.set(v, forKey: "editor.automaticCommands") }
+            Toggle("Update the matching \\end when I rename \\begin", isOn: $p.linkEnvironments)
+                .help("Keep the ending in sync when you edit a matched environment name in this file.")
+                .onChange(of: p.linkEnvironments) { _, v in p.defaults.set(v, forKey: "editor.linkEnvironments") }
             VimControls()
             Rule()
             Subheading("Typesetting")

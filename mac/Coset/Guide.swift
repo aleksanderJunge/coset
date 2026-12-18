@@ -6,6 +6,8 @@ struct Guide: View {
         case start = "First project"
         case share = "Collaboration"
         case files = "Local files"
+        case completion = "Completion"
+        case references = "References"
         case latex = "Preview"
         case git = "Branches & Git"
         case vim = "Vim mode"
@@ -16,6 +18,8 @@ struct Guide: View {
             case .start: return "doc.text"
             case .share: return "person.2"
             case .files: return "folder"
+            case .completion: return "character.cursor.ibeam"
+            case .references: return "link"
             case .latex: return "doc.richtext"
             case .git: return "arrow.triangle.branch"
             case .vim: return "keyboard"
@@ -176,6 +180,56 @@ struct Guide: View {
                 "Keep folders independent",
                 "Each writer needs a separate folder. Keep the same Git branch checked out. Avoid having another sync tool mirror the same working folder."
             )
+        case .completion:
+            block(
+                "Complete a command",
+                "Type a backslash and two letters. Use ↑ and ↓ to choose, Tab or a click to accept and Escape to dismiss. For example, type \\fr and select \\frac. Tab takes you from the numerator to the denominator, then out of the fraction. Shift-Tab goes back inside it."
+            )
+            block(
+                "Insert an environment",
+                "On an empty line, type \\beg and press Tab. Type pr and select proof in the example paper. Coset inserts both ends and puts the cursor in the body. Typing \\end{ offers the innermost open environment."
+            )
+            block(
+                "Rename a pair",
+                "Change proof to equation in \\begin{proof}. Coset also updates the matching \\end{proof} in this file. You can type the name, paste it or pick it from the list. This works in Vim Insert and in Suggesting. Editing the closing name by itself leaves the opening alone."
+            )
+            block(
+                "Use commands from packages",
+                "Coset reads definitions in the paper, its class and packages installed with MacTeX. For example, with \\usepackage{booktabs}, type \\topr to find \\toprule. The file and line show where Coset found the definition. A successful typeset helps find packages loaded by options. TeX can generate names that the editor cannot see."
+            )
+            block(
+                "Choose when to see suggestions",
+                "In Settings, turn off automatic command suggestions or linked names independently. Edit → Complete (⌃⌥Space) opens the list on demand. Reference and citation search still opens as you type."
+            )
+        case .references:
+            block(
+                "Find a result as you write",
+                "Type \\ref{, \\eqref{ or \\cref{ and search by label, title or words from a statement. Try \\ref{lag to find Lagrange’s theorem in the example paper. You can also type a phrase like \\ref{Given an, even when the words span two lines in a theorem. This works offline with Live typesetting off."
+            )
+            block(
+                "Find a citation",
+                "Type \\cite{ and part of an author’s name, title, year or key. In the example paper, try \\cite{Abstract Algebra or \\cite{Judson. Press Tab to insert judson, or ⌃⌘J to inspect the .bib entry and ⌘[ to return. In \\citep[see][p. 7]{first,second}, only the current key changes."
+            )
+            block(
+                "Choose a label",
+                "Use ↑ and ↓, then press Tab or click a result. In a list such as \\cref{first,second}, Coset replaces only the current key. Escape closes the list. Edit → Complete (⌃⌥Space) reopens it inside a reference."
+            )
+            block(
+                "Reference something without a label",
+                "Choose a result marked + Add label… and press Tab. Check the suggested key or type your own, then press Return. Coset inserts the label and reference together, even across files. Undo from the file where you typed the reference. In Suggesting, both changes go to review."
+            )
+            block(
+                "Check the statement",
+                "Place the cursor on a reference and choose Edit → Go to Definition (⌃⌘J). If several definitions share a key, choose the one you want. Edit → Go Back (⌘[) returns you to the sentence. In Vim Normal mode, use Control-] and Control-T."
+            )
+            block(
+                "Review a proposed label",
+                "Suggestions and Proposed include visible changes. A label marked Proposed can be inserted while Suggesting. In direct editing, use ⌃⌘J to inspect it. Original shows only approved labels."
+            )
+            block(
+                "Which files are included?",
+                "Coset follows literal \\input and \\include paths from the current master. Citation search uses the .bib files linked by \\bibliography or \\addbibresource. It works before the first PDF. A macro that generates a filename or label may only resolve when TeX runs."
+            )
         case .latex:
             block(
                 "Typeset on this Mac",
@@ -265,6 +319,7 @@ struct Guide: View {
                     [
                         "Open project|⌘O", "New project|⇧⌘N", "New file|⌘N", "Invitations|⌥⌘I", "People|⇧⌘S",
                         "Save now|⌘S",
+                        "Complete|⌃⌥Space", "Go to definition|⌃⌘J", "Go back|⌘[",
                         "Find in project|⇧⌘F", "Toggle comment|⌘/", "Typeset from scratch|⌘↩", "Jump to PDF|⇧⌘J",
                         "Build log|⇧⌘L", "Export PDF|⇧⌘E", "Source, split, PDF|⌘1, ⌘2, ⌘3",
                     ], id: \.self

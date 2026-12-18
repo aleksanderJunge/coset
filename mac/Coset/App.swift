@@ -422,7 +422,8 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             guard let p = current else { return }
             guard !p.switchingBranch else { return }
             if p.suggestionPanel != nil, let input = p.window?.firstResponder as? NSTextView,
-                !(input is SourceView), ["comment", "bold", "emph", "math", "complete"].contains(action)
+                !(input is SourceView),
+                ["comment", "bold", "emph", "math", "complete", "definition", "referenceBack"].contains(action)
             {
                 // Never send a formatting shortcut from a proposed edit to the live paper.
                 p.notify("Focus the source to edit the live file")
@@ -462,6 +463,8 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             case "bold": p.editor?.wrap("textbf")
             case "math": p.editor?.wrap("$")
             case "complete": p.editor?.complete(nil)
+            case "definition": p.references.definition()
+            case "referenceBack": p.references.back()
             case "build": p.build(full: true)
             case "live": p.toggleLive()
             case "jump": p.jumpToPDF()
@@ -555,6 +558,8 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         edit.addItem(.separator())
         add(edit, "Find…", "find", "f")
         add(edit, "Find in Project…", "search", "f", [.command, .shift])
+        add(edit, "Go to Definition", "definition", "j", [.control, .command])
+        add(edit, "Go Back", "referenceBack", "[")
         add(edit, "Complete", "complete", " ", [.control, .option])
         add(edit, "Comment Selection", "comment", "/")
         add(edit, "Toggle Suggesting", "suggest", "k", [.command, .shift])

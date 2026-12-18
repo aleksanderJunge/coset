@@ -217,6 +217,7 @@ extension Project: SourcePositions {
 
     func setSuggesting(_ on: Bool) {
         guard editor?.hasMarkedText() != true, !switchingBranch else { return }
+        references.dismiss()
         editor?.vim.leaveFocus()
         flushDeferred()
         suggesting = on
@@ -229,6 +230,7 @@ extension Project: SourcePositions {
 
     func setReviewView(_ next: ReviewView) {
         guard next != reviewView, editor?.hasMarkedText() != true, !switchingBranch else { return }
+        references.dismiss()
         editor?.vim.leaveFocus()
         flushDeferred()
         let current = editor?.selectedRange() ?? NSRange(location: 0, length: 0)

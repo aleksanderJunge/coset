@@ -1,24 +1,21 @@
-Coset 0.7.0 adds tracked changes, comments, account recovery and Vim macros.
+Coset 0.8.0 helps you find the right theorem, cite a paper and complete LaTeX commands as you write.
 
-### Review a paper together
+### Find a result or citation
 
-Choose **Editing → Suggesting** above the source or press **⇧⌘K**. Type directly in the paper. Coauthors can discuss, accept or reject each change. Select a passage and press **⌥⌘K** to comment, or mention someone with **@username**.
+- Type `\ref{` and part of a label, title or statement. Choose **+ Add label…** for a result that needs a label. Coset inserts the label and reference together, even across files.
+- Type `\cite{` and search linked BibTeX files by author, title, year or key. In **Example Paper**, try `\cite{Judson`.
+- Press **Tab** to insert a result. **Go to Definition** (⌃⌘J) opens the statement or bibliography entry. **Go Back** (⌘[) returns to your sentence. These searches work offline, even before the first PDF.
 
-Switch between **Original**, **Suggestions** and **Proposed** to compare the approved paper with the proposed wording. You can preview and export either edition. Suggestions stay out of your local TeX files and Git until accepted.
+### Complete commands and environments
 
-### Prepare for a new Mac
+Coset suggests commands from your paper and installed MacTeX packages. Type `\beg` on a blank line, press **Tab** and choose an environment to insert both ends. In a fraction, Tab moves from the numerator to the denominator and then out.
 
-In **Projects → Account**, choose **Create Recovery File**. Save the encrypted `.corec` file outside your papers, keep its code separately and verify it. Anyone with both can access your account. Back up unsent work and local files separately. Restoring your account leaves other Macs signed in.
-
-### Write and typeset
-
-- In Vim Normal mode, type `qa` to record a macro, press `q` to stop and use `@a` to replay it. Macros work in Suggesting mode too.
-- The live preview prepares common fonts in the background to reduce the pause when you first use bold, italic or monospaced text.
+Change `proof` in `\begin{proof}` and the matching `\end{proof}` follows in the same file. This also works with Vim’s `ciw`. In Suggesting, review both name changes together. You can turn off linked names and automatic command suggestions independently in **Settings**.
 
 ### Update Coset
 
-Choose **Coset → Check for Updates** and reopen your usual folder. Each reviewer needs 0.7 or later to see suggestions and comments. Older versions show approved text. macOS may ask for Keychain access again.
+Choose **Coset → Check for Updates** in the regular app. Quit normally to install, then reopen your usual folder. macOS may ask for Keychain access again.
 
 For a fresh install, download **Coset-macOS.zip**, unzip it and drag Coset into Applications. Requires macOS 14 or later on Apple silicon or Intel and MacTeX for typesetting. The Sparkle feed and update archive are signed. The app has an ad hoc signature and lacks Apple notarization, so macOS may block a fresh download.
 
-**CosetTypeset-source.zip** includes the standalone compiler, the modified pdfTeX worker’s complete source and rebuild instructions. You only need the app ZIP to install Coset.
+**CosetTypeset-source.zip** includes the standalone compiler, the modified pdfTeX worker’s complete source and rebuild instructions.

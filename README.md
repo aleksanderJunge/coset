@@ -12,9 +12,9 @@ Unzip the download and use Finder to drag **Coset** into **Applications** before
 
 ![Coset project selector with three sample papers](docs/Projects.png)
 
-## Updating to 0.7
+## Updating to 0.8
 
-Choose **Coset → Check for Updates** in the regular Mac app. Reopen your existing folder after the update. Each coauthor needs 0.7 or later to see [suggestions and comments](#suggesting-mode). Older builds show the approved source. macOS may ask for Keychain access again after an update.
+Choose **Coset → Check for Updates** in the regular Mac app. Quit normally to install the update and reopen your existing folder. Reference search and command suggestions run locally on Macs with 0.8. Each coauthor needs 0.7 or later to see [suggestions and comments](#suggesting-mode). Older builds show the approved source. macOS may ask for Keychain access again after an update.
 
 ## Start a paper
 
@@ -54,6 +54,23 @@ Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Esca
 **Example Paper** opens a short chapter on cosets and index. In the live preview, Coset keeps the current page visible while rendering its replacement and batches rapid changes from coauthors. Vim’s change operator keeps the last PDF visible while it waits for replacement text. The source still syncs immediately.
 
 With **Live** on, let the first build finish, then type in a paragraph you can see in the preview. Coset prepares common font styles in the background to reduce delays the first time you use bold, italic or monospaced text. Coset can resume TeX near the cursor and redraw the visible pages while the complete document finishes in the background. **Page** in the status bar shows the time from the page request through drawing. Changing the preamble, moving to another file or using a different TeX distribution can require a regular build. Search and SyncTeX use the complete document. Export starts a fresh build with MacTeX.
+
+## References, citations and completion
+
+In **Example Paper**, try these in `main.tex` before the bibliography. You can leave Live typesetting off.
+
+| Type | What to try |
+| --- | --- |
+| `\ref{lag` | Press Tab to insert `\ref{thm:lagrange}`. Use **Go to Definition** (⌃⌘J) to visit the theorem in `sections/counting.tex` and **Go Back** (⌘[) to return. |
+| `\cite{Judson` | Search the linked bibliography by author, title, year or key. Completing a citation in a list keeps the other keys and any page notes. |
+| `\beg` | Press Tab on a blank line, type `pr` and choose `proof` or `proposition`. Coset inserts both ends and puts the caret in the body. |
+| `\fr` | Choose `\frac`. Tab moves through the arguments. Shift-Tab goes back. |
+
+Use the arrow keys to select a result, **Tab** or a click to accept and **Escape** to dismiss. **Edit → Complete** (⌃⌥Space) reopens the list. A phrase from a statement can find it even if it has no label. Choose **+ Add label…** and confirm the key to add both the label and reference. Undo from the file where you typed the reference. For a target marked **Proposed**, switch to Suggesting before inserting it.
+
+Editing the opening name of a matched environment updates its closing name in the same file. The body and optional title stay in place. In Suggesting, review both name changes together. You can disable linked names and automatic command suggestions independently under **Settings → Editor**.
+
+Coset reads commands and environments from the current paper, local style files and the packages it finds in MacTeX. For example, `\topr` suggests `\toprule` with `booktabs` loaded. A successful typeset helps identify dependencies loaded by package options. Commands generated at runtime and complex package conditions can lead to missing or extra suggestions.
 
 ## Suggesting mode
 
@@ -144,7 +161,7 @@ scripts/build.sh
 open .build/Local/Coset.app
 ```
 
-For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.7.0 COSET_NIGHTLY_BUILD=17 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
+For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.8.0 COSET_NIGHTLY_BUILD=21 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
 
 By default, rebuilding Nightly changes its ad hoc signature and macOS can ask for Keychain access again. For a personal development build, choose the 40-character fingerprint of your **Apple Development** certificate from `security find-identity -v -p codesigning`. Pass it as `COSET_NIGHTLY_SIGN_IDENTITY` to the Nightly build or store just that fingerprint in `.build/Nightly/signing-identity.local` for repeated builds. This is the public certificate fingerprint. Keep the private key in Keychain. The first signed Nightly may need its own approval. Future builds check that macOS recognizes the previous signed Nightly and the new one as the same app. Signing choices for Nightly do not affect release or test builds.
 

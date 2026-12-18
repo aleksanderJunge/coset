@@ -12,6 +12,61 @@ fn index(v: &Value, k: &str) -> Result<usize> {
     Ok(v[k].as_u64().with_context(|| format!("Missing {k}"))? as usize)
 }
 
+fn splices(request: &Value) -> Result<Vec<(usize, usize, &str)>> {
+    request["edits"]
+        .as_array()
+        .context("Missing edits")?
+        .iter()
+        .map(|edit| {
+            Ok((
+                index(edit, "start")?,
+                index(edit, "delete")?,
+                string(edit, "text")?,
+            ))
+        })
+        .collect()
+}
+
+/// A label and its use can be in separate files. The editor journals one
+/// change and a peer never sees an intermediate version with a dangling use.
+fn paired_edit(replica: &mut Replica, request: &Value, tracked: bool) -> Result<Value> {
+    let groups = request["files"]
+        .as_array()
+        .context("Missing source files")?;
+    ensure!(
+        (1..=2).contains(&groups.len()),
+        "Expected a reference and its target"
+    );
+    let entries = replica.entries()?;
+    let mut ids = BTreeSet::new();
+    let mut files = Vec::new();
+    for group in groups {
+        let id = string(group, "id")?;
+        ensure!(
+            ids.insert(id) && entries.iter().any(|f| f.id == id && f.is_text()),
+            "Source file unavailable"
+        );
+        files.push((id, replica.object(id)?, group));
+    }
+    if tracked {
+        return replica.track_files(&files);
+    }
+    let changes = files
+        .iter()
+        .map(|(id, _, group)| Ok((*id, splices(group)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let base = replica.version();
+    for (id, edits) in changes {
+        if let Err(e) = replica.splice_many(id, &edits) {
+            // A later invalid range must also roll back earlier files.
+            replica.doc.rollback();
+            return Err(e);
+        }
+    }
+    let bytes = replica.delta(&base)?;
+    Ok(json!({"data":encode(&bytes),"token":digest(&bytes)}))
+}
+
 pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
     let op = string(request, "op")?;
     let id = request["id"].as_str().unwrap_or("");
@@ -85,6 +140,7 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
                           "b":replica.mark(id,index(request,"end")?)?})),
         "resolve" => Ok(json!({"start":replica.resolve(id,string(request,"a")?)?,
                              "end":replica.resolve(id,string(request,"b")?)?})),
+        "editFiles" | "trackFiles" => paired_edit(replica, request, op == "trackFiles"),
         "edit" | "batchEdit" | "create" | "rename" | "delete" => {
             let base = replica.version();
             let mut out_id = id.to_owned();
@@ -96,19 +152,7 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
                     string(request, "text")?,
                 )?,
                 "batchEdit" => {
-                    let edits = request["edits"]
-                        .as_array()
-                        .context("Missing edits")?
-                        .iter()
-                        .map(|edit| {
-                            Ok((
-                                index(edit, "start")?,
-                                index(edit, "delete")?,
-                                string(edit, "text")?,
-                            ))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    replica.splice_many(id, &edits)?;
+                    replica.splice_many(id, &splices(request)?)?;
                     if request["restoring"] == true {
                         replica.mark_restore();
                     }

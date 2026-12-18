@@ -63,6 +63,9 @@ public struct TypesetResult: Sendable {
     public internal(set) var bibliography: Bool
     /// A temporary location for SyncTeX. Use pdf for the stable byte snapshot.
     public internal(set) var pdfFile: URL?
+    /// Basenames reported by a successful normal pass. No project paths
+    /// or speculative preview inputs are used to refine editor completions.
+    public internal(set) var installedPackages: Set<String>?
     public internal(set) var waitingForAsset = false
     public internal(set) var accelerated = false
     public internal(set) var resumed = false

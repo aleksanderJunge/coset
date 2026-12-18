@@ -66,9 +66,15 @@ final class VimSession {
     private var replaying = false
     // Keep recordings local to this editor. Never execute arbitrary text
     // from a coauthor, the clipboard or an ordinary yank as keystrokes.
-    private var macros = [String: [String]]()
+    private enum Stroke {
+        case key(String)
+        case reference(command: String, fragment: String, cursor: Int, key: String, proposed: Bool)
+        case completion(CommandChoice, CommandSlot.Kind, fragment: String, query: String, expansion: String)
+        case field(back: Bool)
+    }
+    private var macros = [String: [Stroke]]()
     private var recording: String?
-    private var recorded = [String]()
+    private var recorded = [Stroke]()
     private var lastMacro: String?
     private var playing = [String]()
     private var budget = 0
@@ -87,6 +93,7 @@ final class VimSession {
         update()
     }
     func reset() {
+        project?.references.dismiss()
         cancelRecording()
         editor.vimScroll.stop()
         pageColumn = nil
@@ -206,6 +213,7 @@ final class VimSession {
         update()
     }
     func leaveFocus() {
+        project?.references.dismiss()
         cancelRecording()
         flushMapping()
         if mode == .insert { finishInsert(moveBack: false) }
@@ -249,6 +257,8 @@ final class VimSession {
         clear()
     }
     private func finishInsert(moveBack: Bool = true) {
+        editor.clearFields()
+        project?.references.dismiss()
         if let change = inserting, !replaying, let value = change.insertion,
             !value.isEmpty || !["i", "a", "A", "I"].contains(change.keys.last ?? "")
         {
@@ -310,14 +320,92 @@ final class VimSession {
         recorded.removeAll()
     }
 
-    private func recordKey(_ key: String) {
+    var allowsReferenceCompletion: Bool {
+        !enabled || mode == .insert && playing.isEmpty && !replaying && surround == nil && prefix.isEmpty
+    }
+
+    /// Keep a literal value in the recording, never a row number or a
+    /// sequence of keys derived from another writer's label.
+    func completedReference(_ slot: ReferenceArgument, at: Int, key: String, proposed: Bool, edit: SourceEdit) {
+        didEdit(range: edit.range, replacement: edit.text)
+        selectionChanged()
+        record(
+            .reference(
+                command: slot.command, fragment: slot.key, cursor: at - slot.token.location, key: key,
+                proposed: proposed))
+    }
+
+    func completedCommand(
+        _ slot: CommandSlot, choice: CommandChoice, insertion: CommandSlot.Expansion, replay: Bool
+    ) {
+        didEdit(range: insertion.edit.range, replacement: insertion.edit.text)
+        selectionChanged()
+        if !replay {
+            record(
+                .completion(
+                    choice, slot.kind, fragment: slot.fragment, query: slot.query, expansion: insertion.edit.text))
+        }
+    }
+    func recordField(back: Bool) { record(.field(back: back)) }
+
+    private func play(_ stroke: Stroke) {
+        switch stroke {
+        case .key(let key): run(key)
+        case .field(let back):
+            guard mode == .insert, editor.stepField(back: back, replay: true) else {
+                stopMacro("Macro stopped outside a command argument")
+                return
+            }
+        case .completion(let choice, let kind, let fragment, let query, let expansion):
+            let selection = editor.selectedRange()
+            guard mode == .insert, let project, selection.length == 0,
+                !choice.proposed || project.suggesting,
+                var slot = CommandSlot.find(
+                    TeXReferences(project.activeText), at: selection.location, automatic: false),
+                slot.kind == kind, slot.fragment.sameSource(as: fragment), slot.query.sameSource(as: query),
+                kind != .end || slot.parent == choice.name
+            else {
+                stopMacro("Macro stopped at a different command")
+                return
+            }
+            if kind == .begin, editor.linkedEnvironment(at: slot.token.location) != nil { slot.buildBlock = false }
+            guard editor.expansion(slot, choice: choice).edit.text.sameSource(as: expansion),
+                editor.insertCompletion(slot, choice: choice, replay: true)
+            else {
+                stopMacro("Macro stopped because the command context changed")
+                return
+            }
+        case .reference(let command, let fragment, let cursor, let key, let proposed):
+            let selection = editor.selectedRange()
+            guard mode == .insert, let project, selection.length == 0,
+                !proposed || project.suggesting,
+                let slot = TeXReferences(project.activeText).argument(at: selection.location),
+                slot.command == command, slot.key.sameSource(as: fragment),
+                selection.location - slot.token.location == cursor
+            else {
+                stopMacro("Macro stopped at a different reference argument")
+                return
+            }
+            let (edit, caret) = slot.completion(key)
+            guard editor.applyEdits([edit], cursor: caret) else {
+                stopMacro("Macro stopped at a reference that couldn’t be edited")
+                return
+            }
+            editor.setSelectedRange(NSRange(location: caret, length: 0))
+            didEdit(range: edit.range, replacement: edit.text)
+            selectionChanged()
+        }
+    }
+
+    private func recordKey(_ key: String) { record(.key(key)) }
+    private func record(_ stroke: Stroke) {
         guard recording != nil, playing.isEmpty, !replaying else { return }
         guard recorded.count < Self.macroLimit else {
             cancelRecording()
             notify("Macro recording cancelled at 4,096 keys")
             return
         }
-        recorded.append(key)
+        recorded.append(stroke)
     }
 
     private func macroRegister(_ key: String, recording start: Bool, times: Int) {
@@ -379,7 +467,7 @@ final class VimSession {
                     return
                 }
                 budget -= 1
-                run(entry)
+                play(entry)
             }
         }
     }
@@ -426,6 +514,7 @@ final class VimSession {
             }
         }
         if key == "<Esc>" || key == "<C-c>" {
+            project?.references.dismiss()
             flushMapping()
             run("<Esc>")
             return true
@@ -439,6 +528,7 @@ final class VimSession {
             run(key)
             return true
         }
+        if mode == .insert && key == "<Tab>" && flags.contains(.shift) && editor.handleField(event) { return true }
         if mode == .insert
             && (flags.contains(.option) || flags.contains(.control) || flags.contains(.shift) && key.count > 1)
         {
@@ -451,6 +541,8 @@ final class VimSession {
             feed(key)
             return true
         }
+        if project?.references.handle(event) == true { return true }
+        if mode == .insert && editor.handleField(event) { return true }
         if mode == .insert {
             recordKey(key)
             return false
@@ -512,6 +604,17 @@ final class VimSession {
             macros[name] = recorded
             cancelRecording()
             clear()
+            return
+        }
+        if mode == .normal, prefix.isEmpty, op.isEmpty, prompt.isEmpty, surround == nil,
+            key == "<C-]>" || key == "<C-t>"
+        {
+            clear()
+            if !playing.isEmpty {
+                stopMacro("A macro can’t change reference locations")
+                return
+            }
+            if key == "<C-]>" { project?.references.definition() } else { project?.references.back() }
             return
         }
         recordKey(key)

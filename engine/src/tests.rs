@@ -430,3 +430,71 @@ fn encrypted_markers_pin_exact_project_heads_and_never_edit_a_file() -> Result<(
     assert_eq!(loaded[0].1, points[4].1);
     Ok(())
 }
+
+#[test]
+fn paired_reference_is_one_change_or_none() -> Result<()> {
+    let mut r = Replica::new();
+    let a = r.new_text("main.tex", "See \\ref{Given an")?;
+    let b = r.new_text(
+        "lemma.tex",
+        "🌿\n\\begin{lemma}\nGiven an object…\n\\end{lemma}",
+    )?;
+    let mut peer = Replica::load(&r.snapshot())?;
+    let base = r.version();
+    let mut request = json!({"op":"editFiles","files":[
+        {"id":a,"edits":[{"start":9,"delete":8,"text":"lem:given}"}]},
+        {"id":b,"edits":[{"start":1,"delete":0,"text":"\\label{lem:given}"}]}
+    ]});
+    // 1 splits the supplementary character. The first file must stay put.
+    assert!(editor::handle(&mut r, &request).is_err());
+    assert_eq!(r.text(&a)?, peer.text(&a)?);
+    assert_eq!(r.version(), base);
+    request["files"][1]["edits"][0]["start"] = json!(16);
+    let response = editor::handle(&mut r, &request)?;
+    let delta = decode(response["data"].as_str().unwrap())?;
+    peer.receive(&delta)?;
+    assert_eq!(r.doc.get_changes(&Replica::hashes(&base)?).len(), 1);
+    assert_eq!(peer.text(&a)?, "See \\ref{lem:given}");
+    assert_eq!(
+        peer.text(&b)?,
+        "🌿\n\\begin{lemma}\\label{lem:given}\nGiven an object…\n\\end{lemma}"
+    );
+    assert_eq!(peer.version(), r.version());
+    Ok(())
+}
+
+#[test]
+fn paired_reference_drafts_validate_both_files_before_writing() -> Result<()> {
+    let mut r = Replica::new();
+    r.set_writer(Some("noether"))?;
+    let a = r.new_text("main.tex", "lag")?;
+    let b = r.new_text("lemma.tex", "Text")?;
+    let mut peer = Replica::load(&r.snapshot())?;
+    let base = r.version();
+    let mut request = json!({"op":"trackFiles","files":[
+        {"id":a,"edits":[{"a":r.mark(&a,0)?,"b":r.mark(&a,3)?,"original":"lag","replacement":"lem:lag"}]},
+        {"id":b,"edits":[{"a":r.mark(&b,0)?,"b":r.mark(&b,0)?,"original":"stale","replacement":"\\label{lem:lag}"}]}
+    ]});
+    assert!(editor::handle(&mut r, &request).is_err());
+    assert_eq!(r.version(), base);
+    request["files"][1]["edits"][0]["original"] = json!("");
+    let response = editor::handle(&mut r, &request)?;
+    assert_eq!(response["threads"].as_array().unwrap().len(), 2);
+    peer.receive(&decode(response["data"].as_str().unwrap())?)?;
+    assert_eq!(r.doc.get_changes(&Replica::hashes(&base)?).len(), 1);
+    assert_eq!(peer.text(&a)?, "lag");
+    assert_eq!(peer.text(&b)?, "Text");
+    for (i, id) in [&a, &b].iter().enumerate() {
+        let rows = editor::handle(&mut peer, &json!({"op":"listSuggestions","files":[id]}))?;
+        let row = &rows["items"][0];
+        assert_eq!(row["id"], response["threads"][i]);
+        editor::handle(
+            &mut peer,
+            &json!({"op":"acceptSuggestion","id":id,"thread":row["id"],
+                                        "version":row["version"],"round":row["round"]}),
+        )?;
+    }
+    assert_eq!(peer.text(&a)?, "lem:lag");
+    assert_eq!(peer.text(&b)?, "\\label{lem:lag}Text");
+    Ok(())
+}

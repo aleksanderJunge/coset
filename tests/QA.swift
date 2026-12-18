@@ -239,6 +239,10 @@ extension QA {
             bob.peers.first?.name == "noether" && alice.peers.first?.name == "hilbert", "Mismatched cursor accounts"
         )
         output("PASS  Two native windows with registered names and a live selection")
+        if ProcessInfo.processInfo.environment["COSET_TEST_REFERENCES"] == "1" {
+            try await checkReferences(alice, bob, writer, guestEditor)
+            return
+        }
         capture(original, "Original")
         logPosition(alice, "Prior to edit")
         let before = writer.visibleRect.origin
@@ -282,11 +286,17 @@ extension QA {
         let counting = alice.files.first { $0.path == "sections/counting.tex" }!
         try alice.rename(counting.id, to: "sections/proof.tex")
         try await wait("rename") { bob.file(counting.id)?.path == "sections/proof.tex" }
+        try await wait("unlinked chapter left the index") {
+            alice.references.index?.definitions("thm:lagrange").isEmpty == true
+        }
         try await wait("failed typeset") {
             alice.result?.pdf == nil && alice.result?.problems.isEmpty == false && alice.lastPDF != nil
         }
         try alice.rename(counting.id, to: "sections/counting.tex")
         try await wait("recovered build") { alice.result?.pdf != nil && !alice.building }
+        try await wait("relinked chapter returned to index") {
+            alice.references.index?.definitions("thm:lagrange").count == 1
+        }
         output("PASS  Shared rename, last good PDF during error and live recovery")
         bob.sharing(["op": "pause"])
         try await wait("pause") { bob.paused }
@@ -350,6 +360,7 @@ extension QA {
         try await checkVim(alice, bob, writer, guestEditor)
         try alice.remove(scratch)
         try await wait("delete note") { bob.file(scratch) == nil }
+        try await checkReferences(alice, bob, writer, guestEditor)
         try await checkSuggestions(alice, bob, writer, guestEditor)
         try await checkLiveBranches(alice, bob, writer, guestEditor)
         alice.select(alice.masterID)
@@ -2358,6 +2369,17 @@ extension QA {
         capture(window, "BranchEditor")
         try require(alice.openSuggestionsCount == 1 && bob.openSuggestionsCount == 0, "Review crossed branches")
         try await commit("An alternative proof")
+        let draftReference = "\\label{branch:proof}\\ref{branch:proof}\n"
+        let end = (writer.string as NSString).range(of: "\\end{document}").location
+        try require(end != NSNotFound, "Missing end of branch sample")
+        writer.replace(NSRange(location: end, length: 0), with: draftReference)
+        try await wait("reference isolated to live draft") {
+            alice.references.index?.definitions("branch:proof").count == 1
+                && bob.references.index?.definitions("branch:proof").isEmpty == true
+        }
+        writer.setSelectedRange(NSRange(location: end + draftReference.utf16.count - 2, length: 0))
+        alice.references.definition()
+        try await wait("reference history on draft") { alice.references.hasBack }
         writer.replace(NSRange(location: 0, length: 0), with: "% ahead of Git\n")
         alice.showLiveBranches()
         try await wait("live branches visible") { window.attachedSheet != nil && alice.synced }
@@ -2371,7 +2393,14 @@ extension QA {
         }
         try require(!writer.history.canUndo, "An old undo followed the writer to main")
         bob.switchBranch(to: draftID)
-        let current = "% ahead of Git\n" + proof
+        try await wait("reference history cleared on switch") {
+            !alice.references.hasBack && alice.references.index?.definitions("branch:proof").isEmpty == true
+        }
+        let current =
+            "% ahead of Git\n"
+            + (proof as NSString)
+            .replacingCharacters(
+                in: NSRange(location: end, length: 0), with: draftReference)
         try await wait("coauthor on a live branch without local Git") {
             bob.liveID == draftID && bob.synced && guest.string == current && guest.isEditable
         }
@@ -2387,6 +2416,9 @@ extension QA {
             alice.liveID == draftID && alice.git.state.branch == "proof" && writer.string == revised
                 && writer.isEditable && alice.peers.first?.name == "hilbert"
                 && bob.peers.first?.name == "noether"
+        }
+        try await wait("proof labels after returning to live draft") {
+            alice.references.index?.definitions("branch:proof").count == 1
         }
         let head = try git.run(["show", "HEAD:main.tex"], trim: false)
         let disk = try String(contentsOf: alice.root.appendingPathComponent("main.tex"), encoding: .utf8)

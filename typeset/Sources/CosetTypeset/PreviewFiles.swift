@@ -18,6 +18,33 @@ enum PreviewFiles {
         return log.split(separator: "\n").filter { $0.hasPrefix("INPUT ") }.map { String($0.dropFirst(6)) }
     }
 
+    /// The recorder is already produced by the canonical pass. Treat the
+    /// entries strictly as hints, never as paths to read. A missing, partial
+    /// or unusually large trace should not affect the PDF or the editor.
+    static func installedPackages(_ url: URL) -> Set<String>? {
+        guard let meta = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+            meta.isRegularFile == true, meta.isSymbolicLink != true, let size = meta.fileSize,
+            size <= 2 * 1024 * 1024, let data = try? Data(contentsOf: url), data.count == size
+        else { return nil }
+        var names = Set<String>()
+        for line in data.split(separator: 10) where line.starts(with: "INPUT /usr/local/texlive/".utf8) {
+            guard let slash = line.lastIndex(of: 47), line.endIndex - slash <= 221 else { continue }
+            let name = String(decoding: line[(slash + 1)...], as: UTF8.self)
+            guard
+                name.hasSuffix(".sty") || name.hasSuffix(".cls") || name.hasSuffix(".code.tex")
+                    || name.hasSuffix(".cbx") || name == "biblatex.def",
+                !name.hasPrefix("."),
+                name.utf8.allSatisfy({
+                    (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+                        || [43, 45, 46, 95].contains($0)
+                })
+            else { continue }
+            names.insert(name)
+            if names.count > 192 { return nil }
+        }
+        return names.isEmpty ? nil : names
+    }
+
     /// pdfTeX accepts a plain format file. Inflate the private format once
     /// instead of paying the gzip cost on every keystroke.
     static func unpack(_ url: URL) throws {

@@ -31,6 +31,11 @@ swiftc "${common[@]}" mac/Coset/{SourceEdit,HistoryDiff}.swift tests/HistorySmok
 .build/HistorySmoke
 swiftc "${common[@]}" mac/Coset/{SourceEdit,ReviewText}.swift tests/ReviewSmoke.swift -o .build/ReviewSmoke
 .build/ReviewSmoke
+references=(mac/Coset/{SourceEdit,ReviewText,TeXPairs,EnvironmentEdit,TeXDeclarations,TeXReferences,BibTeX,CitationIndex,ReferenceIndex,TeXPackages,CommandCatalog,CommandCompletion}.swift)
+for test in ReferenceSmoke CitationSmoke EnvironmentSmoke PackageSmoke CommandSmoke; do
+    swiftc "${common[@]}" "${references[@]}" "tests/$test.swift" -o ".build/$test"
+    ".build/$test"
+done
 swiftc "${common[@]}" mac/Coset/Git.swift tests/GitSmoke.swift -o .build/GitSmoke
 .build/GitSmoke
 typeset=".build/Checks/Typeset/$(uname -m)"

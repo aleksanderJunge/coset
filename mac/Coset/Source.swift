@@ -36,6 +36,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     private(set) var fileID = ""
     private var applying = false
     private var modelText = ""
+    func matchesSource(_ text: String) -> Bool { !applying && modelText.sameSource(as: text) }
     var reviewDrawing = ReviewDrawing()
     private(set) var codeFont = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
     private(set) var paragraph = NSMutableParagraphStyle()
@@ -55,6 +56,65 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     private var pairRevision = 0
     private let pairQueue = DispatchQueue(label: "studio.coset.matching", qos: .userInitiated)
     private var pairCache: TeXPairs?
+    private var environmentLink: EnvironmentLink?
+    private var completionFields = [CompletionFields]()
+    func clearFields() { completionFields.removeAll() }
+    private func fieldsChanged(_ edits: [SourceEdit]) {
+        guard !completionFields.isEmpty else { return }
+        guard edits.count == 1 else {
+            clearFields()
+            return
+        }
+        for i in completionFields.indices {
+            if !completionFields[i].apply(edits[0]) {
+                clearFields()
+                return
+            }
+        }
+    }
+    @discardableResult func stepField(back: Bool, replay: Bool = false) -> Bool {
+        guard !completionFields.isEmpty, !hasMarkedText(), isEditable else { return false }
+        let i = completionFields.count - 1
+        guard completionFields[i].contains(selectedRange()),
+            let step = completionFields[i].step(back: back), step.position <= (textStorage?.length ?? 0)
+        else {
+            clearFields()
+            return false
+        }
+        if step.finished { completionFields.removeLast() }
+        let position = NSRange(location: step.position, length: 0)
+        setSelectedRange(position)
+        scrollRangeToVisible(position)
+        if vim.enabled && !replay { vim.recordField(back: back) }
+        return true
+    }
+    func expansion(_ slot: CommandSlot, choice: CommandChoice) -> CommandSlot.Expansion {
+        slot.expansion(choice, indent: vim.enabled && !vim.options.autoIndent ? "" : indentUnit)
+    }
+    func insertCompletion(_ slot: CommandSlot, choice: CommandChoice, replay: Bool = false) -> Bool {
+        let insertion = expansion(slot, choice: choice)
+        guard applyEdits([insertion.edit], cursor: insertion.caret) else { return false }
+        if !insertion.fields.isEmpty { completionFields.append(CompletionFields(insertion.fields)) }
+        let caret = NSRange(location: insertion.caret, length: 0)
+        setSelectedRange(caret)
+        scrollRangeToVisible(caret)
+        if vim.enabled { vim.completedCommand(slot, choice: choice, insertion: insertion, replay: replay) }
+        if !replay && insertion.handoff { _ = project?.references.complete(in: self) }
+        project?.flushDeferred()
+        return true
+    }
+
+    func linkedEnvironment(at start: Int) -> EnvironmentLink? {
+        guard project?.linkEnvironments == true else { return nil }
+        if let link = environmentLink, link.open.location == start { return link }
+        return nil
+    }
+    private func environmentUpdate(_ edit: SourceEdit) -> EnvironmentLink.Update? {
+        guard let p = project, p.linkEnvironments, p.active?.isTeX == true,
+            p.activeID == fileID, !applying, !hasMarkedText()
+        else { return nil }
+        return EnvironmentLink.update(edit, in: modelText as NSString, continuing: environmentLink, pairs: pairs)
+    }
     private var tracking: NSTrackingArea?
     private var hovered: TeXPairs.Pair?
     private var hoverOrigin: CGPoint?
@@ -93,7 +153,9 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         Syntax(#"[{}\[\]]"#, 0x738095, 0x919fb2),
         Syntax(#"\\(?:[a-zA-Z@]+\*?|.)"#, 0x7143aa, 0xc89af4),
         Syntax(#"(?<=\\begin\{)[^}\n]+|(?<=\\end\{)[^}\n]+|(?<=\\documentclass\{)[^}\n]+"#, 0x14648b, 0x8bc4ef),
-        Syntax(#"(?<=\\(?:ref|eqref|label|cite|input|bibliography)\{)[^}\n]+"#, 0x087873, 0x66cbbe),
+        Syntax(
+            #"(?<=\\(?:ref|eqref|[cC]ref|[aA]utoref|nameref|pageref|label|[cC]ite[tp]?|nocite|citeauthor|citeyear|parencite|textcite|autocite|input|bibliography|addbibresource)\{)[^}\n]+"#,
+            0x087873, 0x66cbbe),
         Syntax(#"(?<!\\)\${1,2}[^$\n]+?\${1,2}|\\\([^\n]+?\\\)"#, 0xa04d1a, 0xf5ae74),
         Syntax(#"(?m)(?<!\\)%[^\n]*"#, 0x54825e, 0x84b98a),
     ]
@@ -166,7 +228,10 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     override func setFrameSize(_ newSize: NSSize) {
         let previous = frame.size.width
         super.setFrameSize(newSize)
-        if newSize.width != previous && project != nil { reviewDrawing.resized(self) }
+        if newSize.width != previous && project != nil {
+            if project?.editor === self { project?.references.dismiss() }
+            reviewDrawing.resized(self)
+        }
     }
     func updateReviewDecorations(change: SourceEdit? = nil, ifNeeded: Bool = false) {
         let wasApplying = applying
@@ -217,6 +282,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         {
             return
         }
+        project.references.dismiss()
         cachedSize = project.fontSize
         numbered = lines
         relativeNumbers = options.relativeNumber
@@ -269,6 +335,8 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             }
             return
         }
+        clearFields()
+        if switched { project?.references.dismiss() }
         if switched || selection == nil || !vim.enabled { vimScroll.stop(finish: !switched) }
         if switched && VimSettings.shared.enabled { vim.reset() }
         let origin = enclosingScrollView?.contentView.bounds.origin ?? visibleRect.origin
@@ -354,12 +422,17 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         let text = textStorage?.sourceSnapshot ?? string
         let new = text as NSString
         let (r, s): (NSRange, String)
+        let localReplacement: Bool
         if let (range, replacement) = announcedEdit, NSMaxRange(range) <= old.length,
             old.replacingCharacters(in: range, with: replacement).sameSource(as: text)
         {
             (r, s) = (range, replacement)
+            localReplacement = true
         } else {
+            // A diff of a bulk replacement is not evidence that the author
+            // specifically edited an opening tag.
             (r, s) = Self.diff(old, new)
+            localReplacement = false
         }
         announcedEdit = nil
         guard r.length != 0 || !s.isEmpty else { return }
@@ -368,8 +441,20 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             updateReviewDecorations()
             return
         }
+        let edit = SourceEdit(r, s)
+        let linked = localReplacement ? environmentUpdate(edit) : nil
+        let result: String
         do {
-            try commitSource([SourceEdit(r, s)], resulting: text)
+            if let linked {
+                guard let plan = SourceEdit.plan([edit, linked.mirror], in: old), plan.changes.count == 2 else {
+                    throw CosetError("The pair changed or the new text exceeds the source size limit.")
+                }
+                result = plan.result
+                try commitSource(plan.changes, resulting: result, action: "Rename Environment")
+            } else {
+                result = text
+                try commitSource([edit], resulting: text)
+            }
         } catch {
             // AppKit has already transcribed the input. Restore our replica,
             // including the caret, instead of leaving unsynced text on screen.
@@ -378,15 +463,33 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             return
         }
         if vim.enabled { vim.didEdit(range: r, replacement: s) }
-        guard project.activeText.sameSource(as: text) else {
+        guard project.activeText.sameSource(as: result) else {
             display(id: fileID, text: project.activeText, selection: selectedRange())
             return
         }
-        modelText = text
+        if let linked {
+            // AppKit already applied the opening edit. Publish both changes
+            // as one transaction and only transcribe the second one here.
+            let mirror = linked.mirror
+            var range = mirror.range
+            range.location += s.utf16.count - r.length
+            applying = true
+            textStorage?
+                .replaceCharacters(in: range, with: NSAttributedString(string: mirror.text, attributes: standard))
+            applying = false
+        }
+        fieldsChanged(linked.map { [edit, $0.mirror] } ?? [edit])
+        modelText = result
         typingAttributes = standard
-        indexLines(replacing: r, inserted: s)
-        highlight(change: NSRange(location: r.location, length: s.utf16.count))
-        updateReviewDecorations(change: SourceEdit(r, s))
+        if let linked {
+            indexLines(replacing: NSUnionRange(r, linked.mirror.range))
+            environmentLink = linked.next
+        } else {
+            indexLines(replacing: r, inserted: s)
+        }
+        highlight(change: NSRange(location: r.location, length: s.utf16.count), second: linked?.next.close)
+        updateReviewDecorations(change: linked == nil ? edit : nil)
+        project.references.typed(in: self, at: r.location + s.utf16.count)
         project.cursorChanged(selectedRange())
         DispatchQueue.main.async { [weak project] in project?.flushDeferred() }
     }
@@ -409,6 +512,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !applying, let project, project.activeID == fileID else { return }
         hovered = nil
+        project.references.moved(to: selectedRange())
         if vim.enabled { vim.selectionChanged() }
         project.cursorChanged(selectedRange())
         needsDisplay = true
@@ -430,7 +534,10 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             project.activeText.sameSource(as: modelText)
         else { return false }
         let original = modelText as NSString
-        guard let plan = SourceEdit.plan(edits, in: original), cursor >= 0, cursor <= plan.result.utf16.count else {
+        let linked = edits.count == 1 ? environmentUpdate(edits[0]) : nil
+        let actual = linked.map { edits + [$0.mirror] } ?? edits
+        guard let plan = SourceEdit.plan(actual, in: original), cursor >= 0, cursor <= plan.result.utf16.count
+        else {
             project.notify("The selected text changed or the edit exceeds the source size limit.")
             return false
         }
@@ -442,7 +549,8 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         else { return false }
         announcedEdit = nil
         do {
-            try commitSource(plan.changes, resulting: plan.result)
+            try commitSource(
+                plan.changes, resulting: plan.result, action: linked == nil ? nil : "Rename Environment")
         } catch {
             project.notify(error.localizedDescription)
             return false
@@ -459,11 +567,17 @@ final class SourceView: NSTextView, NSTextViewDelegate {
                 in: item.range, with: NSAttributedString(string: item.text, attributes: standard))
         }
         storage.endEditing()
+        fieldsChanged(plan.changes)
         modelText = plan.result
         typingAttributes = standard
         indexLines(replacing: NSUnionRange(first.range, last.range))
-        let changed = NSUnionRange(first.range, last.range)
-        highlight(change: NSRange(location: changed.location, length: changed.length + offset))
+        if let linked {
+            environmentLink = linked.next
+            highlight(change: linked.next.open, second: linked.next.close)
+        } else {
+            let changed = NSUnionRange(first.range, last.range)
+            highlight(change: NSRange(location: changed.location, length: changed.length + offset))
+        }
         updateReviewDecorations(change: plan.changes.count == 1 ? first : nil)
         didChangeText()
         let caret = NSRange(location: cursor, length: 0)
@@ -493,10 +607,24 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     }
     override func keyDown(with event: NSEvent) {
         hovered = nil
+        if hasMarkedText() {
+            project?.references.dismiss()
+            clearFields()
+        }
+        if event.keyCode == 53 { clearFields() }
         if vim.handle(event) { return }
+        if !vim.enabled, project?.references.handle(event) == true { return }
+        if !vim.enabled && handleField(event) { return }
         super.keyDown(with: event)
     }
+    func handleField(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 48, event.modifierFlags.intersection([.command, .option, .control]).isEmpty else {
+            return false
+        }
+        return stepField(back: event.modifierFlags.contains(.shift))
+    }
     override func menu(for event: NSEvent) -> NSMenu? {
+        project?.references.dismiss()
         let menu = super.menu(for: event) ?? NSMenu()
         guard let project, !project.checkoutBlocked, !project.switchingBranch else { return menu }
         let item = NSMenuItem(title: "Add Comment…", action: #selector(startComment), keyEquivalent: "")
@@ -521,8 +649,18 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             close.representedObject = row
             menu.insertItem(close, at: 0)
         }
+        let offset = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+        if offset != NSNotFound, let jump = project.references.menuDefinition(at: offset) {
+            menu.insertItem(jump, at: 0)
+        }
+        if project.references.hasBack {
+            let back = NSMenuItem(title: "Go Back", action: #selector(returnToReference), keyEquivalent: "")
+            back.target = self
+            menu.insertItem(back, at: 0)
+        }
         return menu
     }
+    @objc private func returnToReference() { project?.references.back() }
     @objc private func viewDiscussion(_ item: NSMenuItem) {
         if let row = item.representedObject as? Suggestion { project?.showSuggestion(row) }
     }
@@ -534,8 +672,10 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     }
     @objc private func startComment() { project?.composeComment() }
     override func resignFirstResponder() -> Bool {
+        clearFields()
+        project?.references.dismiss()
         vimScroll.stop(finish: true)
-        if vim.enabled { vim.leaveFocus() }
+        if vim.enabled && project?.sheet != .addLabel { vim.leaveFocus() }
         return super.resignFirstResponder()
     }
     private var indentUnit: String { vim.enabled ? vim.options.indent : "  " }
@@ -554,12 +694,17 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         replace(sel, with: separator + space)
     }
     override func insertTab(_ sender: Any?) { replace(selectedRange(), with: indentUnit) }
+    override func complete(_ sender: Any?) {
+        guard !hasMarkedText() else { return }
+        if project?.references.complete(in: self) != true { super.complete(sender) }
+    }
+    func completeCommand() { super.complete(nil) }
     override func completions(
         forPartialWordRange charRange: NSRange, indexOfSelectedItem index: UnsafeMutablePointer<Int>?
     ) -> [String] {
         let partial = (string as NSString).substring(with: charRange)
         let list =
-            "documentclass usepackage begin end document title author maketitle date abstract section subsection subsubsection chapter textbf textit texttt emph footnote href label cite ref eqref include input includegraphics figure caption centering linewidth width table tabular item itemize enumerate equation align frac sqrt sin cos sum int prod times infty alpha beta gamma delta epsilon theta lambda omega sigma partial nabla mathbb mathcal mathrm left right quad bibliography bibliographystyle newcommand"
+            "documentclass usepackage begin end document title author maketitle date abstract section subsection subsubsection chapter textbf textit texttt emph footnote href label cite citet citep citeauthor citeyear nocite parencite textcite autocite ref eqref cref Cref autoref pageref nameref include input includegraphics figure caption centering linewidth width table tabular item itemize enumerate equation align frac sqrt sin cos sum int prod times infty alpha beta gamma delta epsilon theta lambda omega sigma partial nabla mathbb mathcal mathrm left right quad bibliography bibliographystyle newcommand"
             .split(separator: " ").map(String.init)
         return list.filter { $0.hasPrefix(partial) && $0 != partial }
     }
@@ -604,6 +749,8 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         }
     }
     override func mouseDown(with event: NSEvent) {
+        clearFields()
+        project?.references.dismiss()
         vimScroll.stop()
         hovered = nil
         if vim.enabled { vim.flushMapping() }
@@ -626,6 +773,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         }
     }
     override func scrollWheel(with event: NSEvent) {
+        project?.references.dismiss()
         vimScroll.stop()
         hovered = nil
         super.scrollWheel(with: event)
@@ -681,6 +829,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     private func indexLines(replacing range: NSRange?, inserted: String? = nil) {
         hovered = nil
         pairCache = nil
+        environmentLink = nil
         pairRevision += 1
         pairWork?.cancel()
         pairWork = nil
@@ -704,7 +853,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         authorRuler?.textChanged(rows: changed)
         needsDisplay = true
     }
-    func highlight(change: NSRange? = nil) {
+    func highlight(change: NSRange? = nil, second: NSRange? = nil) {
         guard let layout = layoutManager else { return }
         let text = modelText as NSString
         if change != nil, text.length > 80000 {
@@ -727,6 +876,10 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         } else {
             _ = pairs
         }
+        tint(change, layout: layout, text: text)
+        if let second { tint(second, layout: layout, text: text) }
+    }
+    private func tint(_ change: NSRange?, layout: NSLayoutManager, text: NSString) {
         // All syntax rules above are line-local. TextKit moves temporary
         // attributes along with the untouched text. Recolor both sides of
         // a split/join and every complete line between them.

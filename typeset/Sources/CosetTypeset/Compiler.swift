@@ -155,7 +155,10 @@ final class Compiler {
             }
             let data = try Data(contentsOf: pdf)
             guard data.starts(with: [37, 80, 68, 70]) else { throw TypesetError("Invalid typesetter output.") }
-            return result(data, file: pdf, Self.parse(last, file: input.master, success: true))
+            var success = result(data, file: pdf, Self.parse(last, file: input.master, success: true))
+            success.installedPackages = PreviewFiles.installedPackages(
+                folder.appendingPathComponent(jobname + ".fls"))
+            return success
         } catch {
             previous = nil
             output += "\n" + error.localizedDescription

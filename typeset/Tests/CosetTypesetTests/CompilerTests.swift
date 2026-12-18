@@ -49,6 +49,31 @@ struct CompilerTests {
         return try FastPreview(input: input, from: engine.folder, reference: bytes)
     }
 
+    @Test func recordedPackagesComeOnlyFromTheSuccessfulPass() throws {
+        let engine = Typesetter()
+        let normal = engine.build(snapshot())
+        let packages = try #require(normal.installedPackages)
+        #expect(packages.isSuperset(of: ["article.cls", "amsmath.sty", "amstext.sty"]))
+        #expect(packages.allSatisfy { !$0.contains("/") })
+        let removed = engine.build(snapshot(math: "\n"))
+        #expect(removed.installedPackages?.contains("amsmath.sty") == false)
+        let failed = engine.build(snapshot(math: "\\undefinedCosetPackageCommand\n"))
+        #expect(failed.pdf == nil && failed.installedPackages == nil)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".fls")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let trace = """
+            INPUT /usr/local/texlive/2025/texmf-dist/tex/latex/foo/foo.sty
+            INPUT /usr/local/texlive/2025/texmf-dist/tex/generic/pgf/tikz.code.tex
+            INPUT ./local.sty
+            INPUT /Users/example/private.sty
+            INPUT /usr/local/texlive/unsafe package.sty
+            INPUT /usr/local/texlive/2025/texmf-dist/tex/latex/base/sample.def
+            OUTPUT /usr/local/texlive/fake.sty
+            """
+        try trace.write(to: url, atomically: true, encoding: .utf8)
+        #expect(PreviewFiles.installedPackages(url) == ["foo.sty", "tikz.code.tex"])
+    }
+
     @Test func firstUseOfTextStylesKeepsTheFastPreview() throws {
         let engine = Typesetter()
         let master = #"""

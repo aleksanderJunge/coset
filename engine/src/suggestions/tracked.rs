@@ -137,6 +137,10 @@ impl Replica {
     }
 
     pub(super) fn track(&mut self, id: &str, file: &ObjId, v: &Value) -> Result<Value> {
+        self.track_files(&[(id, file.clone(), v)])
+    }
+
+    fn prepare_drafts(&self, id: &str, file: &ObjId, v: &Value) -> Result<Vec<Write>> {
         let edits = v["edits"].as_array().context("Missing edits")?;
         ensure!(
             !edits.is_empty() && edits.len() <= 1024,
@@ -213,9 +217,21 @@ impl Replica {
             };
             writes.push(Write { key, old, new });
         }
+        Ok(writes)
+    }
+
+    pub(crate) fn track_files(&mut self, files: &[(&str, ObjId, &Value)]) -> Result<Value> {
+        // Check every original, author and thread version before opening a
+        // transaction. The thread IDs in the response follow request order.
+        let mut writes = Vec::new();
+        for (id, file, request) in files {
+            for w in self.prepare_drafts(id, file, request)? {
+                writes.push((file, w));
+            }
+        }
         let before = self.version();
-        let names: Vec<_> = writes.iter().map(|w| w.key.clone()).collect();
-        for w in writes {
+        let names: Vec<_> = writes.iter().map(|(_, w)| w.key.clone()).collect();
+        for (file, w) in writes {
             if let Err(e) = self.write_draft(file, w) {
                 self.doc.rollback();
                 return Err(e);

@@ -22,7 +22,7 @@ struct TeXPairs {
         var mate = -1
     }
     private var tokens = [Token]()
-    private static let literal = Set([
+    static let literal = Set([
         "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim",
         "lstlisting", "lstlisting*", "minted", "comment", "filecontents", "filecontents*",
     ])
@@ -139,8 +139,12 @@ struct TeXPairs {
                         }
                         j = until
                     }
-                case "verb", "Verb":
+                case "verb", "Verb", "lstinline":
                     if j < end && input[j] == 42 { j += 1 }
+                    if command == "lstinline", j < end, input[j] == 91 {
+                        while j < end && input[j] != 93 && input[j] != 10 && input[j] != 13 { j += 1 }
+                        if j < end && input[j] == 93 { j += 1 }
+                    }
                     if j < end, !space(input[j]) {
                         let separator = input[j]
                         j += 1
@@ -204,6 +208,21 @@ struct TeXPairs {
         let i = index(at: offset)
         return i < tokens.count && NSLocationInRange(offset, tokens[i].range) ? pair(i) : nil
     }
+    /// Hovering can tolerate a broken inner command. An automatic edit
+    /// must never cross an unmatched environment or a group boundary.
+    func renameable(at start: Int) -> Pair? {
+        let i = index(at: start)
+        guard let hit = pair(i), hit.kind == .environment, hit.open.location == start else { return nil }
+        let end = tokens[i].mate
+        for j in (i + 1)..<end {
+            let item = tokens[j]
+            if item.kind == .environment || item.kind == .brace {
+                guard item.mate > i && item.mate < end else { return nil }
+            }
+        }
+        return hit
+    }
+
     func jump(at offset: Int, before endOfLine: Int) -> Pair? {
         var i = index(at: offset)
         while i < tokens.count && tokens[i].range.location < endOfLine {

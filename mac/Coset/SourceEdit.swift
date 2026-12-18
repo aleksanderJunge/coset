@@ -72,12 +72,46 @@ final class UndoPositions {
     // The corresponding UndoManager entries own the points.
     private let points = NSMapTable<NSString, Point>.strongToWeakObjects()
     private func key(_ file: String, _ mark: AnchorPair) -> NSString { (file + "." + mark.a) as NSString }
-    func displaced(by range: NSRange, file: String, replica: Replica) -> Point? {
-        guard range.length > 0, let old = replica.anchor(file, NSRange(location: range.location, length: 0)) else {
-            return nil
+    typealias Displaced = [Int: Point]
+
+    /// A single completion can replace several keystrokes that each
+    /// registered their own inverse. Restore *all* of those character IDs
+    /// on undo. Never attach an old point to a coauthor's replacement just
+    /// because its resolved offset happens to be inside the same range.
+    func displaced(by range: NSRange, file: String, replica: Replica) -> Displaced {
+        guard range.length > 0, points.count > 0 else { return [:] }
+        var result: Displaced = [:]
+        if range.length <= min(32, points.count + 1) {
+            for offset in 0..<range.length {
+                let position = NSRange(location: range.location + offset, length: 0)
+                guard let mark = replica.anchor(file, position),
+                    let point = points.object(forKey: key(file, mark)),
+                    result[offset - 1] !== point
+                else { continue }
+                result[offset] = point
+            }
+        } else {
+            // Bound the work on a long paste by the number of undo points.
+            for case let id as NSString in points.keyEnumerator() where id.hasPrefix(file + ".") {
+                guard let point = points.object(forKey: id),
+                    let position = replica.resolve(file, point.mark),
+                    NSLocationInRange(position.location, range),
+                    replica.anchor(file, position) == point.mark
+                else { continue }
+                result[position.location - range.location] = point
+            }
         }
-        return points.object(forKey: key(file, old))
+        return result
     }
+
+    func restore(_ positions: Displaced, at start: Int, file: String, replica: Replica) {
+        for (offset, point) in positions {
+            if let mark = replica.anchor(file, NSRange(location: start + offset, length: 0)) {
+                _ = remember(mark, file: file, restoring: point)
+            }
+        }
+    }
+
     func remember(_ mark: AnchorPair, file: String, restoring old: Point? = nil) -> Point {
         let id = key(file, mark)
         if let old {

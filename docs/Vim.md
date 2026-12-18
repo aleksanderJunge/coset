@@ -37,6 +37,14 @@ Recordings live in the current editor session. They use letters and digits, stay
 
 Playback stops on a failed line movement or missing search target. Nested calls are supported up to 12 levels. Recursion, closing a paper and undo or redo during playback are blocked. A recording or playback is limited to 4,096 keys.
 
+## References and completion
+
+In Insert mode, type `\ref{` or `\cite{` and search by key or a few words. Use the arrow keys and Tab to choose a result. Escape closes the list and returns to Normal mode. In Normal mode, **Control-]** follows a reference or citation to its definition. **Control-T** returns to the previous position.
+
+Place the cursor on `proof` inside `\begin{proof}`. Type `ciwequation` and press Escape. Coset changes the matching ending in the same file to `\end{equation}`. One `u` restores both names. To edit them separately, turn off linked environment names in Settings.
+
+When a command takes several arguments, Tab advances through them. The completion list takes priority while it is visible. A recorded completion replays the chosen text, even if the order of the list changes.
+
 ## Matching commands and scrolling
 
 Hover over `\begin{proof}` or put the caret anywhere in the command. Coset highlights both ends of that proof, even when it contains another proof. Hovering leaves your selection alone. Highlighting works with Vim mode off.

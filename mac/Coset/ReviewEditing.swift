@@ -3,7 +3,7 @@ import AppKit
 extension SourceView {
     /// All native text input, paste, replace, commands and Vim operations use
     /// the same decision. Undo records which layer the operation affected.
-    func commitSource(_ edits: [SourceEdit], resulting text: String) throws {
+    func commitSource(_ edits: [SourceEdit], resulting text: String, action: String? = nil) throws {
         guard let p = project, p.activeID == fileID, p.canEdit, let source = p.sources[fileID] else {
             throw CosetError("Finish the current review or branch switch before editing.")
         }
@@ -47,11 +47,15 @@ extension SourceView {
             }
             try p.writeApproved(approved, text: result, preview: text)
             rememberApproved(
-                approved, removed: removed, displaced: displaced, action: edits.count > 1 ? "Surround" : "Typing")
+                approved, removed: removed, displaced: displaced,
+                action: action ?? (edits.count > 1 ? "Surround" : "Typing"))
         }
     }
 
-    private func reviewCommand(_ patch: ReviewPatch, prior: Suggestion?, project p: Project) throws -> JSON {
+    func reviewCommand(_ patch: ReviewPatch, prior: Suggestion?, project p: Project, file: String? = nil) throws
+        -> JSON
+    {
+        let fileID = file ?? self.fileID
         var item = JSON()
         if let thread = patch.thread {
             item["thread"] = thread
@@ -85,9 +89,9 @@ extension SourceView {
         history.setActionName(name)
     }
 
-    private func rememberTracked(threads: [String], from: [Suggestion?], to: [Suggestion?]) {
+    func rememberTracked(threads: [String], from: [Suggestion?], to: [Suggestion?], linked: LinkedEdit? = nil) {
         guard !threads.isEmpty, threads.count == from.count, threads.count == to.count else { return }
-        register("Suggest Change") { p, editor in
+        register(linked == nil ? "Suggest Change" : "Suggest Label and Reference") { p, editor in
             let active = threads.map { id in p.suggestions.first { $0.id == id } }
             var commands = [JSON]()
             var cursor: Int?
@@ -122,11 +126,23 @@ extension SourceView {
                         return
                     }
                     let patch = ReviewPatch(thread: key, replacement: edit)
-                    commands.append(try editor.reviewCommand(patch, prior: actual, project: p))
+                    commands.append(
+                        try editor.reviewCommand(patch, prior: actual, project: p, file: linked?.files[i]))
                 }
-                let keys = try p.writeProposals(commands, preview: nil, deleting: false)
+                let redo = linked?.reversed(in: p)
+                let keys: [String]
+                if let linked {
+                    keys = try p.writeReference(
+                        linked.files, commands: commands, tracked: true, cursor: linked.cursor)
+                } else {
+                    keys = try p.writeProposals(commands, preview: nil, deleting: false)
+                }
                 let updated = keys.map { id in p.suggestions.first { $0.id == id } }
-                editor.rememberTracked(threads: keys, from: active, to: updated)
+                editor.rememberTracked(threads: keys, from: active, to: updated, linked: redo)
+                if linked != nil {
+                    editor.finishLinkedUndo(linked)
+                    return
+                }
                 let at = p.activeReview?.spans.first(where: { $0.id == keys.first }).map { NSMaxRange($0.shown) }
                 editor.updateAfterUndo(approved: cursor ?? 0, displayed: at)
             } catch { p.notify(error.localizedDescription) }
@@ -135,26 +151,32 @@ extension SourceView {
 
     private struct UndoPart {
         let start: UndoPositions.Point
-        let displaced: UndoPositions.Point?
+        let displaced: UndoPositions.Displaced
         let expected: String
         let original: String
     }
     func rememberApproved(
-        _ edits: [SourceEdit], removed: [String], displaced: [UndoPositions.Point?],
-        action: String, restoring: [UndoPositions.Point?] = []
+        _ edits: [SourceEdit], removed: [String], displaced: [UndoPositions.Displaced],
+        action: String, restoring: [UndoPositions.Displaced] = [], linked: LinkedEdit? = nil
     ) {
         guard let p = project else { return }
-        let id = fileID
+        let owner = fileID
         var parts = [UndoPart]()
         var shift = 0
         for (i, edit) in edits.enumerated() {
+            let id = linked?.files[i] ?? owner
+            if i > 0, linked?.files[i] != linked?.files[i - 1] { shift = 0 }
             let at = edit.range.location + shift
             guard let mark = p.replica.anchor(id, NSRange(location: at, length: 0)) else { return }
-            let point = p.undoPositions.remember(mark, file: id, restoring: restoring.isEmpty ? nil : restoring[i])
+            if !restoring.isEmpty {
+                p.undoPositions.restore(restoring[i], at: at, file: id, replica: p.replica)
+            }
+            let point = p.undoPositions.remember(mark, file: id)
             parts.append(UndoPart(start: point, displaced: displaced[i], expected: edit.text, original: removed[i]))
             shift += edit.text.utf16.count - edit.range.length
         }
-        if vim.enabled, let mark = parts.first?.start.mark, let first = edits.first {
+        if linked == nil, vim.enabled, let mark = parts.first?.start.mark, let first = edits.first {
+            let id = owner
             let end =
                 first.range.location + first.text.utf16.count
                 - (first.text.last.map { String($0).utf16.count } ?? 0)
@@ -164,9 +186,10 @@ extension SourceView {
                     ? p.replica.anchor(id, NSRange(location: end, length: 0)) : parts.last?.start.mark)
         }
         register(action) { [parts] p, editor in
-            guard let current = p.sources[id] as NSString? else { return }
             var inverse = [SourceEdit]()
-            for part in parts {
+            for (i, part) in parts.enumerated() {
+                let id = linked?.files[i] ?? owner
+                guard let current = p.sources[id] as NSString? else { return }
                 guard let at = p.replica.resolve(id, part.start.mark)?.location else { return }
                 let r = NSRange(location: at, length: part.expected.utf16.count)
                 guard NSMaxRange(r) <= current.length,
@@ -175,22 +198,40 @@ extension SourceView {
                         || p.replica.anchor(id, NSRange(location: at, length: 0)) == part.start.mark
                 else {
                     p.notify(
-                        parts.count > 1
-                            ? "Undo skipped delimiters changed by a coauthor"
-                            : "Undo skipped a range changed by a coauthor")
+                        linked != nil
+                            ? "Undo skipped a label or reference changed by a coauthor"
+                            : parts.count > 1
+                                ? "Undo skipped delimiters changed by a coauthor"
+                                : "Undo skipped a range changed by a coauthor")
                     return
                 }
                 inverse.append(SourceEdit(r, part.original))
             }
-            guard let plan = SourceEdit.plan(inverse, in: current), plan.changes.count == inverse.count,
-                let first = inverse.first
-            else { return }
-            let prior = inverse.map { p.undoPositions.displaced(by: $0.range, file: id, replica: p.replica) }
+            guard let first = inverse.first else { return }
+            let prior = inverse.enumerated()
+                .map {
+                    p.undoPositions.displaced(
+                        by: $0.element.range, file: linked?.files[$0.offset] ?? owner, replica: p.replica)
+                }
             do {
-                try p.writeApproved(inverse, text: plan.result, preview: nil)
+                let redo = linked?.reversed(in: p)
+                if let linked {
+                    try p.writeReference(
+                        linked.files, commands: inverse.map(\.referenceCommand), tracked: false,
+                        cursor: linked.cursor)
+                } else {
+                    guard let current = p.sources[owner] as NSString?,
+                        let plan = SourceEdit.plan(inverse, in: current), plan.changes.count == inverse.count
+                    else { return }
+                    try p.writeApproved(inverse, text: plan.result, preview: nil)
+                }
                 editor.rememberApproved(
                     inverse, removed: parts.map(\.expected), displaced: prior, action: action,
-                    restoring: parts.map(\.displaced))
+                    restoring: parts.map(\.displaced), linked: redo)
+                if linked != nil {
+                    editor.finishLinkedUndo(linked)
+                    return
+                }
                 editor.updateAfterUndo(
                     approved: first.range.location + (inverse.count == 1 ? first.text.utf16.count : 0))
             } catch { p.error(error) }
