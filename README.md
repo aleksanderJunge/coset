@@ -12,6 +12,10 @@ Unzip the download and use Finder to drag **Coset** into **Applications** before
 
 ![Coset project selector with three sample papers](docs/Projects.png)
 
+## Updating to 0.7
+
+Choose **Coset → Check for Updates** in the regular Mac app. Reopen your existing folder after the update. Each coauthor needs 0.7 or later to see [suggestions and comments](#suggesting-mode). Older builds show the approved source. macOS may ask for Keychain access again after an update.
+
 ## Start a paper
 
 Open Coset to see **Projects**. Local editing works without an account. For a test paper with multiple files, a figure, equations and references, choose **Example Paper**. Install [MacTeX](https://www.tug.org/mactex/) for pdfLaTeX, BibTeX and SyncTeX.
@@ -35,17 +39,43 @@ Choose **Coset → Check for Updates**. If a paper with **Needs attention** bloc
 
 ### Upgrading from 0.1.0
 
-Only the central service can connect collaborators. The previous invitation links and nearby sessions no longer work. Your working files remain on disk. Accounts are specific to this Mac login and kept in the login Keychain. There is no account transfer or recovery yet. See [the server operator guide](docs/Architecture.md#server-operations) for issuing registration keys.
+Only the central service can connect collaborators. The previous invitation links and nearby sessions no longer work. Your working files remain on disk. Each macOS login keeps one Coset account in its login Keychain. See [the server operator guide](docs/Architecture.md#server-operations) for issuing registration keys.
+
+## Account recovery
+
+While signed in, choose **Projects → Account → Create Recovery File**, save `username.corec` outside your project folders, keep the code separately and verify the saved file. On a new Mac, choose **Restore Account** on the activation screen. You’ll get access to shared projects and their history. Check pending uploads first and keep a separate backup of local work. Other Macs stay signed in. See [the recovery guide](docs/AccountRecovery.md).
 
 ## Editor and preview
 
 Hover over a `\begin{proof}` or `\end{proof}` command to highlight its partner. Moving the caret onto the command works too.
 
-Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Escape** to return to Normal mode. Use `%` to jump between matching commands, `ma` to mark a position and `ysiw)` to surround a word. Add personal configuration files in **Settings → Configure Vim**. See [Vim mode](docs/Vim.md) for smooth scrolling, marks, surround commands and an example vimrc.
+Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Escape** to return to Normal mode. Use `%` to jump between matching commands, `ma` to mark a position and `ysiw)` to surround a word. Record a macro with `qa`, stop with `q` in Normal mode and replay with `@a`. Add personal configuration files in **Settings → Configure Vim**. See [Vim mode](docs/Vim.md) for more commands and an example vimrc.
 
 **Example Paper** opens a short chapter on cosets and index. In the live preview, Coset keeps the current page visible while rendering its replacement and batches rapid changes from coauthors. Vim’s change operator keeps the last PDF visible while it waits for replacement text. The source still syncs immediately.
 
-With **Live** on, let the first build finish, then type in a paragraph you can see in the preview. Coset can resume TeX near the cursor and redraw the visible pages while the complete document finishes in the background. **Page** in the status bar shows the time from the page request through drawing. Changing the preamble, moving to another file or using a different TeX distribution can require a regular build. Search and SyncTeX use the complete document. Export starts a fresh build with MacTeX.
+With **Live** on, let the first build finish, then type in a paragraph you can see in the preview. Coset prepares common font styles in the background to reduce delays the first time you use bold, italic or monospaced text. Coset can resume TeX near the cursor and redraw the visible pages while the complete document finishes in the background. **Page** in the status bar shows the time from the page request through drawing. Changing the preamble, moving to another file or using a different TeX distribution can require a regular build. Search and SyncTeX use the complete document. Export starts a fresh build with MacTeX.
+
+## Suggesting mode
+
+Choose **Editing → Suggesting** above the source, or press **⇧⌘K**. Write directly in the editor. Insertions, deletions, paste, Vim commands and macros are now suggestions. Keep typing in a replacement to revise the same suggestion. Your choice follows you across tabs and is remembered for this folder on this Mac. Switch back to **Editing** to make direct changes.
+
+| View | Source | Live PDF and default export |
+| --- | --- | --- |
+| **Original** | Approved text. Read only while Suggesting. | Approved paper |
+| **Suggestions** | Proposed text with writer-coloured insertions and crossed-out deletions | Proposed paper |
+| **Proposed** | Clean proposed text, still editable | Proposed paper |
+
+- The default view is **Suggestions**. Crossed-out text is drawn beside the replacement or above the affected paragraph. It stays out of the text you copy, search or typeset. An unapplied suggestion stays out of the local source files and Git.
+- Click another writer’s change to review it. **Option-click** works on your own changes too. Right-click for **Accept Suggestion**, **Reject Suggestion** or **View Discussion**. For a comment, select a passage and press **⌥⌘K**. On a suggestion this opens the existing discussion.
+- Click the speech bubbles or choose **View → Suggestions**. **⌃⌘↓** and **⌃⌘↑** step through discussions on this branch. Start in the main file and follow source order, or filter by author, file and type. Drag the divider to resize the discussion.
+- Type **@username** in a comment or reply, or use the **@** button to choose a project member. Choose **Mentions of me** in the filter menu to find requests. Mentioning someone is visible to the project. It neither sends an email nor grants access.
+- **Unread** brings together new proposals, comments, revised wording, replies and decisions on discussions you took part in. The discussion names the reviewer. Line Authors credits the writer of accepted text. Read status stays on this Mac. Close a comment or reply with Escape to keep it private in **Drafts**. Signed-in writers can pick up encrypted drafts after reopening the project. Local folders without an account keep drafts until the project closes.
+- A writer can keep revising their own suggestion. If the wording changes while you review it, choose **Review Latest** before deciding. **Accept** writes the change to the approved text in one undoable step. Undo leaves the review in **Closed**. Reopen a resolved comment or a rejected change from there if you need another pass.
+- If someone rewrites a commented passage, select its new location in the same file, choose **Reattach…**, check both quotations and choose **Move Comment**. The thread and replies move together. Coset never moves a proposed replacement onto different text.
+- The **held** count opens changes left out of the proposed text and PDF. For overlapping suggestions, compare both versions against the same passage. Reject one to review the remaining version. If the source itself changed, check the current passage before making a fresh suggestion.
+- **Export PDF** lets you choose **Original** or **Proposed** when changes are pending. It takes a snapshot when you open the save dialog, so edits arriving while you pick a name won’t change that PDF. Both editions omit review marks and comments.
+- Changes sync as you type. If two writers accept the same revision offline, it appears once after reconnection. A simultaneous rejection cannot undo an acceptance. Independently accepted alternatives and concurrent direct edits to the same words can still need manual reconciliation.
+- Everyone reviewing needs a build with inline tracking. Older clients see approved text. Edits made in external editors follow the ordinary file sync path even when Coset is in Suggesting mode.
 
 ## Project History
 
@@ -114,7 +144,11 @@ scripts/build.sh
 open .build/Local/Coset.app
 ```
 
-For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.6.0 COSET_NIGHTLY_BUILD=11 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
+For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.7.0 COSET_NIGHTLY_BUILD=17 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
+
+By default, rebuilding Nightly changes its ad hoc signature and macOS can ask for Keychain access again. For a personal development build, choose the 40-character fingerprint of your **Apple Development** certificate from `security find-identity -v -p codesigning`. Pass it as `COSET_NIGHTLY_SIGN_IDENTITY` to the Nightly build or store just that fingerprint in `.build/Nightly/signing-identity.local` for repeated builds. This is the public certificate fingerprint. Keep the private key in Keychain. The first signed Nightly may need its own approval. Future builds check that macOS recognizes the previous signed Nightly and the new one as the same app. Signing choices for Nightly do not affect release or test builds.
+
+For a public Developer ID build, configure the separate release certificate and follow [the signing and notarization steps](docs/Architecture.md#mac-releases). Only the explicit submission step sends a build to Apple.
 
 The local build uses the host architecture and disables the production update feed. The build downloads the pinned Sparkle framework and checks its SHA-256 digest. Cargo dependencies are locked. The Swift build was tested with Swift 6.3 in Swift 5 language mode.
 

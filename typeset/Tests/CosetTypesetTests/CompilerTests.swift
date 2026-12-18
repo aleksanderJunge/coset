@@ -49,6 +49,54 @@ struct CompilerTests {
         return try FastPreview(input: input, from: engine.folder, reference: bytes)
     }
 
+    @Test func firstUseOfTextStylesKeepsTheFastPreview() throws {
+        let engine = Typesetter()
+        let master = #"""
+            \documentclass{article}
+            \input{math}
+            \begin{document}
+            \input{parts/proof}
+            \end{document}
+            """#
+        // Palatino uses virtual fonts. The default class uses preloaded
+        // Computer Modern metrics even when no bold glyph has been printed.
+        for packages in ["", #"\usepackage{mathpazo}\usepackage[T1]{fontenc}"#] {
+            func paper(_ text: String) -> BuildInput {
+                snapshot(master: master, proof: text, math: packages + "\n")
+            }
+            let input = paper("Plain text.")
+            let reference = try #require(engine.build(input).pdf)
+            let fast = try FastPreview(
+                input: input, seed: Scratch(copying: engine.folder, as: "font-test"),
+                reference: reference, dumpPreamble: !packages.isEmpty)
+            for folder in [engine.folder, fast.folder] {
+                let unchanged = try Data(contentsOf: folder.appendingPathComponent("main.tex"))
+                #expect(unchanged == input.source["main.tex"])
+            }
+            for text in [#"\texttt{Code}"#, #"\textbf{Bold}"#, #"\textit{Italic}"#, #"{\bf B} {\it I} {\tt T}"#] {
+                let edit = paper(text)
+                let quick = try fast.pass(edit)
+                let pdf = try #require(quick.pdf)
+                let normal = try #require(engine.build(edit).pdf)
+                #expect(quick.accelerated && FastPreview.equivalent(pdf, normal))
+                #expect(!FastPreview.equivalent(pdf, reference))
+            }
+        }
+    }
+
+    @Test func unsupportedFontSampleDoesNotDisablePreview() throws {
+        let engine = Typesetter()
+        let header = #"\AtBeginDocument{\def\ttfamily{\errmessage{No monospace}}}"# + "\n"
+        let input = snapshot(math: header)
+        let fast = try makePreview(input, engine: engine)
+        let edit = snapshot(proof: fragment + "\nStill ordinary text.", math: header)
+        let quick = try fast.pass(edit)
+        let normal = try #require(engine.build(edit).pdf)
+        let pdf = try #require(quick.pdf)
+        #expect(FastPreview.equivalent(pdf, normal))
+        #expect(!quick.log.contains("No monospace"))
+    }
+
     @Test func includedFileResumesAndMatchesCleanTypeset() async throws {
         let engine = Typesetter()
         let input = snapshot()

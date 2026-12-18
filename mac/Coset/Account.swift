@@ -28,6 +28,32 @@ struct Account: Codable {
     init() {
         seed = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
     }
+    var activated: Bool {
+        seed.count == 32 && Self.valid(username) && pendingName.isEmpty && pendingKey.isEmpty
+    }
+    func matches(_ other: Account) -> Bool {
+        activated && other.activated && username == other.username && seed == other.seed
+    }
+
+    /// The recovery format is independent of the Keychain's Codable
+    /// representation. Never export activation details or local state.
+    func recovery() throws -> AccountRecovery {
+        guard activated else { throw CosetError("Finish activating your account before creating a recovery file.") }
+        var payload = seed + Data(username.utf8)
+        payload.append(Data(repeating: 0, count: 56 - payload.count))
+        return try AccountRecovery(sealing: payload)
+    }
+    init(recovering file: Data, code: String) throws {
+        let bytes = try AccountRecovery.unlock(file, code: code)
+        let field = bytes.suffix(24)
+        let name = field.prefix { $0 != 0 }
+        guard field.dropFirst(name.count).allSatisfy({ $0 == 0 }),
+            let user = String(data: name, encoding: .ascii), Self.valid(user)
+        else { throw AccountRecovery.mismatch }
+        seed = Data(bytes.prefix(32))
+        username = user
+    }
+
     private func derive(_ purpose: String) -> Data {
         HKDF<SHA256>
             .deriveKey(
@@ -36,6 +62,11 @@ struct Account: Codable {
                 outputByteCount: 32
             )
             .withUnsafeBytes { Data($0) }
+    }
+    /// Local review notes use a separate key from network authentication
+    /// and project sharing. No additional Keychain lookup is needed.
+    func reviewDraftKey(_ scope: String) -> SymmetricKey {
+        SymmetricKey(data: derive("private-review/v1/" + scope))
     }
     var token: String { derive("authenticate").web64 }
     func ticket(_ room: String) -> String { derive("folder/" + room).web64 }
@@ -49,7 +80,7 @@ struct Account: Codable {
         return s.hasPrefix("@") ? String(s.dropFirst()) : s
     }
     static func valid(_ name: String) -> Bool {
-        name.range(of: "^[a-z][a-z0-9_]{2,23}$", options: .regularExpression) != nil
+        name.range(of: #"^[a-z][a-z0-9_]{2,23}\z"#, options: .regularExpression) != nil
     }
     private func context(_ room: String, owner: String, recipient: String) -> Data {
         Data("Coset/project/v2/\(room)/\(owner)/\(recipient)".utf8)
@@ -85,9 +116,18 @@ struct Account: Codable {
 /// server has committed. Tests use an isolated in-memory wallet.
 enum AccountStore {
     #if COSET_QA
+        private static let testLock = NSLock()
         private static var testAccount: Account?
-        static func read() throws -> Account? { testAccount }
-        static func save(_ account: Account) throws { testAccount = account }
+        private static var testDenied = false
+        static func denyAccessForTest(_ denied: Bool) { testLock.withLock { testDenied = denied } }
+        static func read() throws -> Account? {
+            try testLock.withLock {
+                if testDenied { throw CosetError("Unlock your login Keychain and try again.") }
+                return testAccount
+            }
+        }
+        static func save(_ account: Account) throws { testLock.withLock { testAccount = account } }
+        static func resetForTest() { testLock.withLock { testAccount = nil } }
     #else
         private static var query: [String: Any] {
             // The nightly is a separate app but connects to the same Coset
@@ -138,6 +178,31 @@ enum AccountStore {
             }
         }
     #endif
+
+    /// Adding is atomic. Another copy of Coset can start an activation or
+    /// finish an import after the restore sheet was opened. Never take the
+    /// update path, even if a duplicate looks like the same username.
+    static func addRestored(_ account: Account) throws {
+        guard account.activated else { throw AccountRecovery.invalid }
+        let occupied = CosetError(
+            "This Mac already has an account or a pending activation. Nothing was replaced. Reopen Coset to check it."
+        )
+        #if COSET_QA
+            try testLock.withLock {
+                guard testAccount == nil else { throw occupied }
+                testAccount = account
+            }
+        #else
+            var attributes = query
+            attributes[kSecAttrLabel as String] = "Coset · Account"
+            attributes[kSecValueData as String] = try JSONEncoder().encode(account)
+            let result = SecItemAdd(attributes as CFDictionary, nil)
+            if result == errSecDuplicateItem { throw occupied }
+            guard result == errSecSuccess else {
+                throw CosetError("Couldn’t add the account to your login Keychain. Unlock it and try again.")
+            }
+        #endif
+    }
 
     /// A one-time activation may be preloaded from a secure pipe on this Mac.
     static func provision() throws {

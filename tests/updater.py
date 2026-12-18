@@ -10,7 +10,10 @@ import subprocess as sp
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
@@ -21,6 +24,40 @@ generator = sparkle/"bin/generate_appcast"
 
 def plist(bundle):
     return bundle/"Contents/Info.plist"
+
+
+class FixtureFeed(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        self.server.requests.append(urlsplit(self.path).path)
+        super().do_GET()
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+
+def reject_modified_update(server, tmp, exe, current, file, changed, expect_archive):
+    # Keep both files parseable and the same length. Only the signature should fail.
+    original = file.read_bytes()
+    assert len(changed) == len(original) and changed != original
+    try:
+        file.write_bytes(changed)
+        if expect_archive:
+            with zipfile.ZipFile(file) as package:
+                assert package.testzip() is None
+        else:
+            ET.parse(file)
+        server.requests.clear()
+        result = sp.run([exe], cwd=tmp, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=32)
+        assert result.returncode == 2 and "Update failed" in result.stdout, result.stdout[-1500:]
+        print(result.stdout[-500:], flush=True)
+        assert "Staged" not in result.stdout
+        assert "/appcast.xml" in server.requests
+        assert ("/Fixture.zip" in server.requests) == expect_archive, server.requests
+        assert plistlib.loads(plist(current).read_bytes())["CFBundleVersion"] == "1"
+        print(f"PASS  Rejected modified {file.name} without staging an update", flush=True)
+    finally:
+        file.write_bytes(original)
 
 
 def make_app(app, rev, executable, info):
@@ -39,8 +76,9 @@ def verify(tmp):
     # This directory and the entire test server only contain generated fixtures.
     public = tmp/"feed"
     public.mkdir()
-    handler = functools.partial(SimpleHTTPRequestHandler, directory=public)
+    handler = functools.partial(FixtureFeed, directory=public)
     server = ThreadingHTTPServer(("127.0.0.1",0), handler)
+    server.requests = []
     base = f"http://127.0.0.1:{server.server_port}/"
     threading.Thread(target=server.serve_forever,daemon=True).start()
     try:
@@ -64,6 +102,13 @@ def verify(tmp):
         sp.run(["ditto","-c","-k","--keepParent",future,archive],check=True)
         sp.run([generator,"--ed-key-file",secret,"--maximum-deltas","0","--download-url-prefix",base,public],check=True)
         assert appid in (public/"appcast.xml").read_text()
+        feed = public/"appcast.xml"
+        modified = feed.read_bytes().replace(b"<title>1.0.2</title>", b"<title>1.0.3</title>", 1)
+        reject_modified_update(server, tmp, exe, current, feed, modified, False)
+        damaged = bytearray(archive.read_bytes())
+        assert damaged[:4] == b"PK\x03\x04"
+        damaged[10] ^= 1  # Local header modification time, outside the compressed data.
+        reject_modified_update(server, tmp, exe, current, archive, damaged, True)
         result=sp.run([exe],cwd=tmp,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,timeout=32)
         print(result.stdout[-1500:],flush=True)
         assert result.returncode==0

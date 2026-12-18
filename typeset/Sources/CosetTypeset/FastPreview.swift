@@ -116,6 +116,7 @@ final class FastPreview {
         bibliography = Bibliography.signature(input, in: folder)
         referenceWarnings = warnings
         header = Self.preamble(input)
+        let fonts = try? FontSample(input, header: header, seed: seed)
         let format = folder.appendingPathComponent("CosetPre.fmt")
         if dumpPreamble, header != nil,
             input.master.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_-]*\.tex$"#, options: .regularExpression) != nil,
@@ -137,7 +138,9 @@ final class FastPreview {
         }
         guard continuing() else { throw TypesetError("Preview canceled.") }
         try PreviewFiles.unpack(format)
-        try PreviewFiles.index(files, in: folder)
+        let extra = fonts?.files(continuing: continuing) ?? []
+        guard continuing() else { throw TypesetError("Preview canceled.") }
+        try PreviewFiles.index(files, fonts: extra, in: folder)
         arguments = Tool.flags + ["-synctex=-1", "-fmt=./CosetPre", "./" + input.master]
         let result = try pass(input, continuing: continuing)
         guard let pdf = result.pdf, Self.equivalent(reference, pdf, continuing: continuing) else {

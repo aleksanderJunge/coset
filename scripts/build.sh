@@ -5,18 +5,36 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 export CFLAGS="${CFLAGS:--mmacosx-version-min=14.0}"
 build=.build/Local
 id=studio.coset.local
-sparkle=$(scripts/sparkle.sh)
+identity=-
+distribution_identity=-
 swiftflags=(-O -whole-module-optimization)
 more=()
 case "${1:-}" in
     --release)
         build=.build/Release
         id=studio.coset.editor
+        source scripts/distribution.sh
+        distribution_identity=$(coset_release_identity "$build")
         ;;
     --nightly)
         build=.build/Nightly
         id=studio.coset.nightly
         swiftflags+=(-D COSET_NIGHTLY)
+        # A local signing choice must never carry over to a public release.
+        # Once configured, abort if the cert is unavailable. Falling back to
+        # an ad hoc build would change the identity trusted by Keychain.
+        if [[ -n "${COSET_NIGHTLY_SIGN_IDENTITY:-}" || -e "$build/signing-identity.local" ]]; then
+            identity=${COSET_NIGHTLY_SIGN_IDENTITY:-$(cat "$build/signing-identity.local")}
+            if [[ ! "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+                echo "Expected the 40-digit fingerprint of an Apple Development signing identity." >&2
+                exit 1
+            fi
+            if ! /usr/bin/security find-identity -v -p codesigning |
+                awk -v id="$identity" 'toupper($2) == toupper(id) && $3 == "\"Apple" && $4 == "Development:" { found=1 } END { exit !found }'; then
+                echo "The configured Apple Development identity is unavailable. Nightly was not replaced." >&2
+                exit 1
+            fi
+        fi
         ;;
     --tests|--qa)
         build=.build/QA
@@ -26,11 +44,19 @@ case "${1:-}" in
             id=studio.coset.checks
         fi
         swiftflags=(-Onone -D COSET_QA -j 5)
-        more+=(tests/QA.swift)
+        more+=(tests/QA.swift tests/RecoveryQA.swift)
         ;;
     "") ;;
     *) echo "Use scripts/build.sh [--release|--nightly|--tests|--qa]" >&2; exit 2 ;;
 esac
+sparkleflags=()
+sign_options=()
+if [[ "$id" == studio.coset.nightly ]]; then
+    sign_options=(--options runtime)
+else
+    sparkle=$(scripts/sparkle.sh)
+    sparkleflags=(-F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks')
+fi
 mkdir -p .build/modules "$build"
 stage=$(mktemp -d "$PWD/.build/bundle-XXXXXX")
 app="$stage/Coset.app/Contents"
@@ -58,8 +84,10 @@ if [[ "$id" == studio.coset.nightly ]]; then
         /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $COSET_NIGHTLY_BUILD" "$app/Info.plist"
     fi
 fi
-ditto "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle.framework"
-cp "$sparkle/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"
+if [[ "$id" != studio.coset.nightly ]]; then
+    ditto "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle.framework"
+    cp "$sparkle/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"
+fi
 typeset=typeset/Sources/CosetTypeset
 cp .build/Coset.icns .build/MenuTemplate.png docs/ThirdParty.txt "$typeset/Typeset.sb" "$app/Resources/"
 # Opt in explicitly. A checkout without the separate native worker still
@@ -70,7 +98,6 @@ if [[ "${COSET_PAGE_ENGINE:-0}" == 1 ]]; then
     cp "$engine/coset-tex" "$app/Helpers/"
     cp "$typeset/Pages.sb" "$app/Resources/"
     ditto "$engine/Notices" "$app/Resources/TeX-Notices"
-    codesign --force --sign - "$app/Helpers/coset-tex"
 fi
 ditto demo "$app/Resources/Example"
 archs=("$(uname -m)")
@@ -111,7 +138,7 @@ for arch in "${archs[@]}"; do
         -emit-library -static "$typeset"/*.swift -o "$module/libCosetTypeset.a"
     swiftc "${common[@]}" "${swiftflags[@]}" -import-objc-header mac/Bridge.h -L "$rust" -lcoset_core \
         -I "$module" -L "$module" -lCosetTypeset \
-        -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
+        ${sparkleflags[@]+"${sparkleflags[@]}"} \
         mac/Coset/*.swift ${more[@]+"${more[@]}"} -o "$dir/Coset"
     swiftc "${common[@]}" "${swiftflags[@]}" mac/Status.swift -o "$dir/CosetStatus"
     cp "$rust/coset" "$dir/Service"
@@ -137,10 +164,58 @@ if [[ "$id" == studio.coset.editor || "$id" == studio.coset.nightly ]]; then
         exit 1
     fi
 fi
-codesign --force --sign - "$app/Helpers/CosetStatus"
-codesign --force --sign - "$app/Helpers/coset"
-codesign --force --sign - "$stage/Coset.app"
-codesign --verify --deep --strict "$stage/Coset.app"
+nightly_runtime() {
+    local arch details
+    for arch in arm64 x86_64; do
+        details=$(/usr/bin/codesign --display --verbose=4 --arch "$arch" "$1" 2>&1) || return 1
+        grep -Eq '^CodeDirectory .*flags=0x[[:xdigit:]]+\([^)]*runtime[,)]' <<<"$details" || return 1
+    done
+}
+
+# Avoid asking for the development key again for identical private helpers.
+# Verify the pinned certificate and compare both executables under the same
+# signature on temporary copies. The main app is always signed anew.
+sign_helper() {
+    local name=$1
+    local previous="$build/Coset.app/Contents/Helpers/$name" next="$app/Helpers/$name"
+    local tmp="$stage/compare-$name"
+    if [[ "$id" == studio.coset.nightly && "$identity" != - && -f "$previous" && ! -L "$previous" ]]; then
+        mkdir "$tmp"
+        cp "$previous" "$tmp/signed"
+        if codesign --verify --strict --all-architectures -R="certificate leaf = H\"$identity\"" "$tmp/signed" 2>/dev/null &&
+            nightly_runtime "$tmp/signed" &&
+            scripts/check-worker.sh "$tmp/signed" "$next" "$tmp/compare" >/dev/null 2>&1; then
+            cp "$tmp/signed" "$next"
+            echo "Reused verified signature for unchanged $name" >&2
+            return
+        fi
+    fi
+    codesign --force --sign "$identity" ${sign_options[@]+"${sign_options[@]}"} "$next"
+}
+if [[ "$id" == studio.coset.editor && "$distribution_identity" != - ]]; then
+    coset_distribution_components "$stage/Coset.app" coset_sign_component
+    coset_verify_distribution "$stage/Coset.app"
+    if [[ -d "$build/Coset.app" ]] && ! coset_is_adhoc "$build/Coset.app"; then
+        scripts/check-app-identity.sh "$id" "$build/Coset.app" "$stage/Coset.app"
+    fi
+else
+    if [[ -f "$app/Helpers/coset-tex" ]]; then sign_helper coset-tex; fi
+    sign_helper CosetStatus
+    sign_helper coset
+    codesign --force --sign "$identity" ${sign_options[@]+"${sign_options[@]}"} "$stage/Coset.app"
+fi
+codesign --verify --deep --strict --all-architectures "$stage/Coset.app"
+if [[ "$id" == studio.coset.nightly ]]; then
+    for program in "$stage/Coset.app" "$app"/Helpers/*; do
+        nightly_runtime "$program" || { echo "Nightly requires the hardened runtime on both architectures." >&2; exit 1; }
+    done
+fi
+if [[ "$id" == studio.coset.nightly && -d "$build/Coset.app" ]]; then
+    old_signature=$(codesign --display --verbose=2 "$build/Coset.app" 2>&1)
+    if [[ "$old_signature" != *"Signature=adhoc"* ]]; then
+        scripts/check-nightly-identity.sh "$build/Coset.app" "$stage/Coset.app"
+    fi
+fi
 if [[ -e "$build/Coset.app" ]]; then mv "$build/Coset.app" "$stage/Previous.app"; fi
 mv "$stage/Coset.app" "$build/Coset.app"
 echo "$PWD/$build/Coset.app"

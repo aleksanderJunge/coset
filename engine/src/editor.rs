@@ -56,6 +56,31 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
             Ok(json!({}))
         }
         "text" => Ok(json!({"text":replica.text(id)?})),
+        "listSuggestions" => {
+            let mut rows = vec![];
+            for id in request["files"]
+                .as_array()
+                .context("Missing files")?
+                .iter()
+                .filter_map(Value::as_str)
+            {
+                let result = replica.suggestion_request(id, "suggestions", request)?;
+                for mut row in result["items"]
+                    .as_array()
+                    .context("Missing suggestions")?
+                    .iter()
+                    .cloned()
+                {
+                    row["file"] = json!(id);
+                    rows.push(row);
+                }
+            }
+            Ok(json!({"items": rows}))
+        }
+        "track" | "suggestions" | "propose" | "replySuggestion" | "acceptSuggestion"
+        | "closeSuggestion" | "reopenSuggestion" | "reattachComment" => {
+            replica.suggestion_request(id, op, request)
+        }
         "mark" => Ok(json!({"a":replica.mark(id,index(request,"start")?)?,
                           "b":replica.mark(id,index(request,"end")?)?})),
         "resolve" => Ok(json!({"start":replica.resolve(id,string(request,"a")?)?,

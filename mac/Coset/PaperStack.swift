@@ -51,6 +51,8 @@ final class PaperStack: NSView {
     private var stagingVersion = 0
     private var position: PaperView.Reading?
     private var queued: Data?
+    private var lastReset: DispatchTime?
+    private var resetHold: DispatchWorkItem?
     private var tiles = PaperTiles()
     private var check: DispatchWorkItem?
     private var deadline: DispatchWorkItem?
@@ -74,15 +76,63 @@ final class PaperStack: NSView {
         view.autoresizingMask = [.width, .height]
         addSubview(view, positioned: .below, relativeTo: nil)
     }
+    private func newView() -> PaperView {
+        let view = PaperView(frame: bounds)
+        view.configure(nil)
+        attach(view)
+        return view
+    }
+
+    /// A branch reset and an offscreen replacement can arrive before a
+    /// queued tile has drawn. Both must detach the old view as one unit.
+    private func install(_ next: PaperView) {
+        let old = front
+        let hadFocus = (window?.firstResponder as? NSView)?.isDescendant(of: old) == true
+        next.project = project
+        next.tileDrawn = nil
+        front = next
+        project?.preview = next
+        old.retire()
+        if hadFocus { window?.makeFirstResponder(next) }
+    }
+
+    // PDFKit keeps analyzing a document even after it has left the view.
+    // When a sequence of resets would open throwaway papers, keep just the
+    // latest one. A first switch and ordinary live updates never wait.
+    private func coalesceResets() {
+        let now = DispatchTime.now()
+        let previous = lastReset
+        lastReset = now
+        guard let previous, now < previous + .milliseconds(250) else { return }
+        let resume = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.resetHold = nil
+            let latest = self.queued
+            self.queued = nil
+            if let latest { self.update(latest) }
+        }
+        resetHold = resume
+        DispatchQueue.main.asyncAfter(deadline: now + .milliseconds(120), execute: resume)
+    }
+
     func update(_ data: Data?) {
         guard let data else {
             surface.clear()
+            guard front.document != nil || queued != nil else { return }
             discard()
-            front.replace(nil)
+            coalesceResets()
+            if front.document != nil {
+                install(newView())
+                front.report()
+            }
             return
         }
         let version = project?.pdfVersion ?? 0
         guard version >= surface.version else { return }
+        if resetHold != nil {
+            queued = data
+            return
+        }
         if data == front.displayed {
             if surface.version >= 0 { surface.clear() }
             if staging != nil { discard() }
@@ -92,14 +142,23 @@ final class PaperStack: NSView {
             queued = staging.displayed == data ? nil : data
             return
         }
-        guard front.document != nil, window != nil, bounds.width > 1, bounds.height > 1 else {
+        guard front.document != nil else {
             surface.clear()
-            front.replace(data)
+            front.load(data)
             return
         }
-        let next = PaperView(frame: bounds)
-        next.configure(nil)
-        attach(next)
+        let next = newView()
+        guard window != nil, bounds.width > 1, bounds.height > 1 else {
+            surface.clear()
+            next.load(data, at: front.reading)
+            guard next.document != nil else {
+                next.retire()
+                return
+            }
+            install(next)
+            next.report()
+            return
+        }
         staging = next
         stagingVersion = version
         let reading = front.reading
@@ -109,7 +168,7 @@ final class PaperStack: NSView {
             self.tiles.add(id, area)
             self.scheduleCheck()
         }
-        next.replace(data, at: reading)
+        next.load(data, at: reading)
         guard next.document != nil else {
             discard()
             return
@@ -175,34 +234,27 @@ final class PaperStack: NSView {
             if ready { readySwaps += 1 } else { fallbackSwaps += 1 }
         #endif
         let latest = queued
-        let old = front
-        let hadFocus = (window?.firstResponder as? NSView)?.isDescendant(of: old) == true
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             context.allowsImplicitAnimation = false
             surface.willSwap()
-            next.copySelection(from: old)
-            old.project = nil
-            next.project = project
-            front = next
-            project?.preview = next
+            next.copySelection(from: front)
             staging = nil
-            next.tileDrawn = nil
-            old.removeFromSuperview()
+            install(next)
             surface.didSwap(in: self, version: stagingVersion)
-            if hadFocus { window?.makeFirstResponder(next) }
         }
         discard()
         front.report()
         if let latest { update(latest) }
     }
     private func discard() {
+        resetHold?.cancel()
+        resetHold = nil
         check?.cancel()
         deadline?.cancel()
         check = nil
         deadline = nil
-        staging?.tileDrawn = nil
-        staging?.removeFromSuperview()
+        staging?.retire()
         staging = nil
         position = nil
         queued = nil

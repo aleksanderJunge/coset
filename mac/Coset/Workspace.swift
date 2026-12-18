@@ -17,9 +17,11 @@ struct Workspace: View {
                     Spacer()
                     Text("Read only").foregroundStyle(Paint.faint)
                     if p.switchPending {
-                        Button("Finish Switch") { p.retryBranch() }.buttonStyle(OutlineButton()).disabled(p.switchingBranch)
+                        Button("Finish Switch") { p.retryBranch() }.buttonStyle(OutlineButton())
+                            .disabled(p.switchingBranch)
                     } else {
-                        Button("Check Again") { p.service.send(["op": "flush"]) { _ in } }.buttonStyle(OutlineButton())
+                        Button("Check Again") { p.service.send(["op": "flush"]) { _ in } }
+                            .buttonStyle(OutlineButton())
                     }
                 }
                 .font(.system(size: 12.5)).padding(.horizontal, 16).padding(.vertical, 7)
@@ -61,12 +63,8 @@ struct Workspace: View {
         .font(.system(size: 13))
         .ignoresSafeArea()
         .overlay(alignment: .bottom) {
-            if !p.notice.isEmpty {
-                Text(p.notice).font(.system(size: 12.5, weight: .medium)).padding(.horizontal, 15)
-                    .padding(.vertical, 9)
-                    .background(.regularMaterial, in: Capsule())
-                    .shadow(color: .black.opacity(0.13), radius: 7, y: 2)
-                    .padding(.bottom, 47).allowsHitTesting(false)
+            if p.suggestionPanel == nil || p.layout == .paper {
+                WorkspaceNotice(message: p.notice).padding(.bottom, 47)
             }
         }
         .sheet(item: $p.sheet) { sheet in SheetContent(p: p, sheet: sheet) }
@@ -81,83 +79,143 @@ struct Workspace: View {
     }
 }
 
+private struct WorkspaceNotice: View {
+    let message: String
+    var body: some View {
+        if !message.isEmpty {
+            Text(verbatim: message).font(.system(size: 12.5, weight: .medium))
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 15).padding(.vertical, 9)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .shadow(color: .black.opacity(0.13), radius: 7, y: 2)
+                .padding(.horizontal, 12).allowsHitTesting(false)
+        }
+    }
+}
+
 struct SourcePane: View {
     @ObservedObject var p: Project
     @State private var hover: String?
+    @State private var drawerHeight: CGFloat = 260
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 3) {
-                ScrollViewReader { reader in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 0) {
-                            ForEach(p.openIDs, id: \.self) { id in
-                                if let file = p.file(id) { tab(file).id(id) }
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                HStack(spacing: 3) {
+                    ScrollViewReader { reader in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 0) {
+                                ForEach(p.openIDs, id: \.self) { id in
+                                    if let file = p.file(id) { tab(file).id(id) }
+                                }
                             }
                         }
+                        .onChange(of: p.activeID) { _, f in reader.scrollTo(f) }
                     }
-                    .onChange(of: p.activeID) { _, f in reader.scrollTo(f) }
-                }
-                Spacer(minLength: 0)
-                ToolButton(
-                    "person.text.rectangle", p.showLineAuthors ? "Hide line authors  ⌃⌘A" : "Show line authors  ⌃⌘A",
-                    selected: p.showLineAuthors, small: true
-                ) { p.showLineAuthors.toggle() }
-                .disabled(p.active?.isSource != true)
-                ToolButton("clock.arrow.circlepath", "Show file history", small: true) {
-                    p.showHistory(p.activeID)
-                }
-                .disabled(p.active?.isSource != true || !p.isConnected)
-                ToolButton("magnifyingglass", "Find in file  ⌘F", small: true) {
-                    CosetApp.shared.find(p)
-                }
-                .disabled(p.active?.isSource != true)
-                ToolButton("scope", "Jump to PDF  ⌘⇧J", small: true) { p.jumpToPDF() }
-                    .disabled(p.result?.pdf == nil).padding(.trailing, 8)
-            }
-            .frame(height: 40).background(Paint.bar)
-            Rule()
-            ZStack {
-                Paint.paper
-                if !p.ready {
-                    if p.syncError.isEmpty {
-                        ProgressView().controlSize(.small)
+                    Spacer(minLength: 0)
+                    SuggestionTools(p: p)
+                    if geo.size.width < 430 {
+                        compactTools
                     } else {
-                        EmptyViewMessage(
-                            symbol: "exclamationmark.triangle", title: "Opening project", detail: p.syncError)
-                    }
-                } else if let f = p.active {
-                    if f.isSource {
-                        SourceEditor(project: p)
-                    } else {
-                        AssetViewer(url: p.root.appendingPathComponent(f.path), revision: p.assetRevision)
-                    }
-                } else if p.joinInProgress || p.shared {
-                    EmptyViewMessage(
-                        symbol: "arrow.triangle.2.circlepath", title: "Waiting for files",
-                        detail: "Coset will open the main document when this project syncs.")
-                } else {
-                    VStack {
-                        Spacer()
-                        EmptyViewMessage(
-                            symbol: "doc.badge.plus", title: "A new project",
-                            detail: "Add your first source file, or copy existing files into this folder."
-                        )
-                        .frame(height: 135)
-                        HStack {
-                            Button("New File…") {
-                                p.targetID = ""
-                                p.sheet = .newFile
-                            }
-                            .buttonStyle(MainButton())
-                            Button("Add Files…") { CosetApp.shared.addFiles(p) }.buttonStyle(OutlineButton())
+                        ToolButton(
+                            "person.text.rectangle",
+                            p.showLineAuthors ? "Hide line authors  ⌃⌘A" : "Show line authors  ⌃⌘A",
+                            selected: p.showLineAuthors, small: true
+                        ) { p.showLineAuthors.toggle() }
+                        .disabled(p.active?.isSource != true)
+                        ToolButton("clock.arrow.circlepath", "Show file history", small: true) {
+                            p.showHistory(p.activeID)
                         }
-                        Spacer()
+                        .disabled(p.active?.isSource != true || !p.isConnected)
+                        ToolButton("magnifyingglass", "Find in file  ⌘F", small: true) {
+                            CosetApp.shared.find(p)
+                        }
+                        .disabled(p.active?.isSource != true)
+                        ToolButton("scope", "Jump to PDF  ⌘⇧J", small: true) { p.jumpToPDF() }
+                            .disabled(p.result?.pdf == nil).padding(.trailing, 8)
                     }
                 }
+                .frame(height: 40).background(Paint.bar)
+                Rule()
+                if p.suggesting || p.openSuggestionsCount > 0 || p.reviewView != .suggestions {
+                    ReviewStrip(p: p)
+                    Rule()
+                }
+                ZStack {
+                    Paint.paper
+                    if !p.ready {
+                        if p.syncError.isEmpty {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            EmptyViewMessage(
+                                symbol: "exclamationmark.triangle", title: "Opening project", detail: p.syncError)
+                        }
+                    } else if let f = p.active {
+                        if f.isSource {
+                            SourceEditor(project: p)
+                        } else {
+                            AssetViewer(url: p.root.appendingPathComponent(f.path), revision: p.assetRevision)
+                        }
+                    } else if p.joinInProgress || p.shared {
+                        EmptyViewMessage(
+                            symbol: "arrow.triangle.2.circlepath", title: "Waiting for files",
+                            detail: "Coset will open the main document when this project syncs.")
+                    } else {
+                        VStack {
+                            Spacer()
+                            EmptyViewMessage(
+                                symbol: "doc.badge.plus", title: "A new project",
+                                detail: "Add your first source file, or copy existing files into this folder."
+                            )
+                            .frame(height: 135)
+                            HStack {
+                                Button("New File…") {
+                                    p.targetID = ""
+                                    p.sheet = .newFile
+                                }
+                                .buttonStyle(MainButton())
+                                Button("Add Files…") { CosetApp.shared.addFiles(p) }.buttonStyle(OutlineButton())
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if p.suggestionPanel != nil { WorkspaceNotice(message: p.notice).padding(.bottom, 16) }
+                }
+                if let panel = p.suggestionPanel {
+                    let minimum: CGFloat =
+                        p.currentSuggestion.map { p.isContested($0) } == true
+                        ? 320 : (geo.size.width < 400 && p.currentSuggestion != nil ? 300 : 215)
+                    let range: ClosedRange<CGFloat> = minimum...max(minimum, geo.size.height - 177)
+                    let height = min(range.upperBound, max(range.lowerBound, drawerHeight))
+                    ReviewDivider(height: $drawerHeight, visible: height, range: range)
+                    SuggestionDrawer(p: p, panel: panel)
+                        .frame(height: height)
+                        .background(Paint.bar)
+                        .onChange(of: geo.size) { _, _ in p.keepReviewVisible() }
+                        .onChange(of: height) { _, _ in p.keepReviewVisible() }
+                }
             }
+            .clipped()
         }
-        .clipped()
     }
+    private var compactTools: some View {
+        Menu {
+            Button(p.showLineAuthors ? "Hide Line Authors" : "Show Line Authors") { p.showLineAuthors.toggle() }
+                .disabled(p.active?.isSource != true)
+            Button("File History…") { p.showHistory(p.activeID) }
+                .disabled(p.active?.isSource != true || !p.isConnected)
+            Divider()
+            Button("Find in File…") { CosetApp.shared.find(p) }.disabled(p.active?.isSource != true)
+            Button("Jump to PDF") { p.jumpToPDF() }.disabled(p.result?.pdf == nil)
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.system(size: 15)).foregroundStyle(Paint.body)
+                .frame(width: 26, height: 24)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .padding(.trailing, 6).help("More source tools").accessibilityLabel("More source tools")
+    }
+
     private func tab(_ f: ProjectFile) -> some View {
         let on = p.activeID == f.id
         return HStack(spacing: 0) {
@@ -195,7 +253,16 @@ struct PreviewPane: View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "doc.richtext").foregroundStyle(Paint.faint).font(.system(size: 13))
-                Text("Preview").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Paint.body)
+                Text(
+                    p.showingProposals
+                        ? "Proposed PDF"
+                        : p.hasReviewEdits && p.reviewView == .original ? "Original PDF" : "Preview"
+                )
+                .lineLimit(1).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Paint.body)
+                .help(
+                    p.showingProposals
+                        ? "The PDF includes proposed edits. Choose Original or Proposed when exporting."
+                        : "The PDF shows approved text.")
                 Spacer(minLength: 3)
                 pageControl
                 Spacer(minLength: 1)
@@ -215,7 +282,7 @@ struct PreviewPane: View {
                 .disabled(p.lastPDF == nil)
                 Rule(vertical: true).frame(height: 15).padding(.horizontal, 2)
                 ToolButton("square.and.arrow.up", "Export PDF…  ⌘⇧E", small: true) { p.export() }
-                    .disabled(p.lastPDF == nil)
+                    .disabled(p.lastPDF == nil && !(p.hasReviewEdits && p.master != nil))
             }
             .padding(.leading, 15).padding(.trailing, 11).frame(height: 40).background(Paint.bar)
             Rule()

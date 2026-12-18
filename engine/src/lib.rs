@@ -9,6 +9,7 @@ pub mod editor;
 pub mod history;
 pub mod paths;
 pub mod records;
+mod suggestions;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use automerge::{
     transaction::Transactable, AutoCommit, ChangeHash, Cursor, ObjId, ObjType, ReadDoc, ROOT,
@@ -213,10 +214,13 @@ impl Replica {
     }
     pub fn mark(&self, id: &str, pos: usize) -> Result<String> {
         let obj = self.body(id)?;
-        let cursor = if pos >= self.doc.length(&obj) {
-            Cursor::End
-        } else {
-            self.doc.get_cursor(&obj, pos, None)?
+        // In a UTF-16 document, length can scan the entire file. A normal
+        // character lookup is indexed. Only pay for the explicit end marker
+        // when there is no character at this offset.
+        let cursor = match self.doc.get_cursor(&obj, pos, None) {
+            Ok(cursor) => cursor,
+            Err(_) if pos >= self.doc.length(&obj) => Cursor::End,
+            Err(err) => return Err(err.into()),
         };
         Ok(encode(&cursor.to_bytes()))
     }

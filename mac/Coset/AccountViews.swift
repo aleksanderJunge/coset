@@ -63,6 +63,10 @@ struct ActivationView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
+                    if library.canRestore {
+                        Button("Restore Account…") { library.sheet = .recovery(.restore) }
+                            .buttonStyle(.plain).foregroundStyle(Paint.accent)
+                    }
                     Spacer()
                     Button(library.busy ? "Activating…" : "Activate Coset") { activate() }.buttonStyle(MainButton())
                         .keyboardShortcut(.defaultAction)
@@ -169,7 +173,7 @@ struct AccountSheet: View {
                 } else {
                     PanelHeading(
                         icon: "person.crop.circle", title: "Account",
-                        detail: "Activate Coset to join shared projects.")
+                        detail: library.loaded ? "Activate Coset to join shared projects." : library.accountStatus)
                 }
                 Spacer()
             }
@@ -178,7 +182,39 @@ struct AccountSheet: View {
                     "Your account is stored in this Mac’s login Keychain. Give a project owner your username to receive an invitation."
                 )
                 .foregroundStyle(Paint.body).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack {
+                        Label("Account recovery", systemImage: "lock.shield").fontWeight(.semibold)
+                        Spacer()
+                        if let date = library.recoveryChecked {
+                            Text("Verified " + date.formatted(date: .abbreviated, time: .omitted))
+                                .font(.caption).foregroundStyle(Paint.accent)
+                                .help("Last successful verification on this Mac")
+                        }
+                    }
+                    Text("Keep access to your shared projects if you move to another Mac.")
+                        .font(.callout).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button("Create Recovery File…") { library.sheet = .recovery(.create) }
+                            .buttonStyle(OutlineButton())
+                        Button("Verify File…") { library.sheet = .recovery(.verify) }
+                            .buttonStyle(OutlineButton())
+                    }
+                    .disabled(library.busy)
+                }
+                .padding(13).background(Paint.panel, in: RoundedRectangle(cornerRadius: 10))
+            } else if !library.loaded {
+                if library.issue.isEmpty {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text("Allow Keychain access to check this Mac’s account. You can still open local papers.")
+                        .foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
+                    Button("Try Again") { library.start() }.buttonStyle(OutlineButton())
+                }
             } else {
+                if library.canRestore {
+                    Button("Restore Account…") { library.sheet = .recovery(.restore) }.buttonStyle(OutlineButton())
+                }
                 Button("Activate Coset…") {
                     library.sheet = nil
                     library.section = .projects

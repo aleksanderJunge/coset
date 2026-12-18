@@ -39,6 +39,11 @@ struct ProjectVersion: Identifiable {
         case "rename": return "File renamed"
         case "create": return "File added"
         case "restore": return "Restored content"
+        case "suggest": return "Proposed change"
+        case "discuss": return "Comment"
+        case "accept": return "Accepted suggestion"
+        case "close": return "Closed review"
+        case "reopen": return "Reopened review"
         case "before": return name
         default: return count > 1 ? "\(count) edits" : "Edit"
         }
@@ -52,6 +57,11 @@ struct ProjectVersion: Identifiable {
         case "rename": return "pencil.line"
         case "create": return "plus.square"
         case "restore", "before": return "arrow.uturn.backward"
+        case "suggest": return "square.and.pencil"
+        case "discuss": return "text.bubble"
+        case "accept": return "checkmark.circle"
+        case "close": return "bubble.left"
+        case "reopen": return "arrow.uturn.backward.bubble"
         default: return "pencil"
         }
     }

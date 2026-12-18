@@ -21,6 +21,22 @@ When a change command such as `Vc` or `ciw` removes some text, the live PDF keep
 
 Coset saves automatically. Undo follows the edits you made in the current file while preserving concurrent changes from other writers.
 
+## Suggesting with Vim
+
+Press **⇧⌘K** to switch between Editing and Suggesting. Try `ciw`, type your replacement and press Escape. The deletion and the new word form one suggestion. Use `u` to undo that command or **⌃R** to redo it. Your coauthors can keep writing while you suggest. Commands such as surround that touch two separate places keep the intervening text available to other writers.
+
+Both Suggestions and Proposed give Vim the clean proposed source. A crossed-out word cannot be yanked or matched by a motion. **Original** is read only until you switch back to Editing or choose another view. Edits to a file in a separate terminal Vim session still count as external saves.
+
+## Keyboard macros
+
+In Normal mode, type `qa` to start recording into register `a`. Look for **recording @a** in the status bar. Perform your edits, return to Normal mode and press `q` to stop. Use `@a` to play it, `@@` to repeat the last macro, or `5@a` to play it five times. Start with `qA` to append to the same recording.
+
+For example, to turn a list of lines into LaTeX list items, start at the first line. Type `qaI\item `, press Escape, then type `j0q`. This adds the first item and moves down. Type `3@a` to process the next three lines. One `u` undoes that counted playback.
+
+Recordings live in the current editor session. They use letters and digits, stay separate from ordinary yanks, and never enter a paper or sync to a coauthor. Only the resulting edits or tracked suggestions sync. Recorded mappings play as their expanded commands. Command-key shortcuts, mouse actions and input method composition are outside the recorder. Changing tabs or leaving the editor cancels an unfinished recording.
+
+Playback stops on a failed line movement or missing search target. Nested calls are supported up to 12 levels. Recursion, closing a paper and undo or redo during playback are blocked. A recording or playback is limited to 4,096 keys.
+
 ## Matching commands and scrolling
 
 Hover over `\begin{proof}` or put the caret anywhere in the command. Coset highlights both ends of that proof, even when it contains another proof. Hovering leaves your selection alone. Highlighting works with Vim mode off.

@@ -64,6 +64,16 @@ final class VimSession {
     private var inserting: Change?
     private var insertOrigin = 0
     private var replaying = false
+    // Keep recordings local to this editor. Never execute arbitrary text
+    // from a coauthor, the clipboard or an ordinary yank as keystrokes.
+    private var macros = [String: [String]]()
+    private var recording: String?
+    private var recorded = [String]()
+    private var lastMacro: String?
+    private var playing = [String]()
+    private var budget = 0
+    private var macroFailed = false
+    private static let macroLimit = 4096
 
     init(_ editor: SourceView) { self.editor = editor }
     func configure() {
@@ -77,6 +87,7 @@ final class VimSession {
         update()
     }
     func reset() {
+        cancelRecording()
         editor.vimScroll.stop()
         pageColumn = nil
         flushMapping()
@@ -110,7 +121,8 @@ final class VimSession {
         } else {
             label = prompt.isEmpty ? (strokes + mapping).joined() : prompt
         }
-        if status?.input != label { status?.input = label }
+        let display = (recording.map { "recording @" + $0 + "  " } ?? "") + label
+        if status?.input != display { status?.input = display }
         editor.needsDisplay = true
     }
     private func notify(_ text: String) { project?.notify(text) }
@@ -120,7 +132,7 @@ final class VimSession {
         let range: NSRange
         if mode == .visualBlock {
             // Retain both corners across a collaborator's insertion above a block.
-            if let replica = project?.replica,
+            if let replica = project,
                 let a = replica.anchor(editor.fileID, NSRange(location: anchor, length: 0)),
                 let z = replica.anchor(editor.fileID, NSRange(location: head, length: 0))
             {
@@ -164,7 +176,7 @@ final class VimSession {
         }
         let selected = editor.selectedRange()
         if mode == .visualBlock {
-            if remote, let replica = project?.replica, let ends = blockEnds,
+            if remote, let replica = project, let ends = blockEnds,
                 let a = replica.resolve(editor.fileID, ends.0)?.location,
                 let z = replica.resolve(editor.fileID, ends.1)?.location
             {
@@ -194,6 +206,7 @@ final class VimSession {
         update()
     }
     func leaveFocus() {
+        cancelRecording()
         flushMapping()
         if mode == .insert { finishInsert(moveBack: false) }
         clear()
@@ -292,6 +305,95 @@ final class VimSession {
         }
     }
 
+    private func cancelRecording() {
+        recording = nil
+        recorded.removeAll()
+    }
+
+    private func recordKey(_ key: String) {
+        guard recording != nil, playing.isEmpty, !replaying else { return }
+        guard recorded.count < Self.macroLimit else {
+            cancelRecording()
+            notify("Macro recording cancelled at 4,096 keys")
+            return
+        }
+        recorded.append(key)
+    }
+
+    private func macroRegister(_ key: String, recording start: Bool, times: Int) {
+        clear()
+        let name = !start && key == "@" ? lastMacro ?? "" : key.lowercased()
+        guard name.utf8.count == 1, "abcdefghijklmnopqrstuvwxyz0123456789".contains(name) else {
+            stopMacro("Choose a macro register from a–z or 0–9")
+            return
+        }
+        if start {
+            guard playing.isEmpty else {
+                stopMacro("Cannot record during playback")
+                return
+            }
+            recording = name
+            recorded = key == name ? [] : macros[name] ?? []
+            return
+        }
+        guard let keys = macros[name], !keys.isEmpty else {
+            stopMacro("No macro in @" + name)
+            return
+        }
+        guard playing.count < 12, !playing.contains(name) else {
+            stopMacro("Recursive macro stopped")
+            return
+        }
+        let outer = playing.isEmpty
+        let history = editor.history
+        let groupPlayback = outer && history.groupingLevel == 0
+        let file = editor.fileID
+        if outer {
+            budget = Self.macroLimit
+            macroFailed = false
+            lastMacro = name
+        }
+        if groupPlayback { history.beginUndoGrouping() }
+        playing.append(name)
+        defer {
+            playing.removeLast()
+            if outer {
+                if macroFailed {
+                    if mode == .insert { finishInsert() }
+                    mode = .normal
+                    clear()
+                }
+                if groupPlayback { history.endUndoGrouping() }
+                lastMacro = name
+            }
+        }
+        for _ in 0..<times {
+            for entry in keys {
+                guard !macroFailed else { return }
+                guard editor.fileID == file, enabled else {
+                    stopMacro("Macro stopped at a file change")
+                    return
+                }
+                guard budget > 0 else {
+                    stopMacro("Macro stopped at 4,096 keys")
+                    return
+                }
+                budget -= 1
+                run(entry)
+            }
+        }
+    }
+
+    private func stopMacro(_ message: String) {
+        if !playing.isEmpty { macroFailed = true }
+        notify(message)
+    }
+
+    private func failedMotion() {
+        if !playing.isEmpty { stopMacro("Macro stopped at an unavailable motion") }
+        clear()
+    }
+
     /// Keep Command shortcuts, IME composition and ordinary Insert typing in
     /// AppKit. Normal-mode key comparisons use the user's keyboard layout.
     func handle(_ event: NSEvent) -> Bool {
@@ -333,7 +435,7 @@ final class VimSession {
             run(key)
             return true
         }
-        if !prompt.isEmpty || ["m", "'", "`", "[", "]", "g'", "g`"].contains(prefix) {
+        if !prompt.isEmpty || ["q", "@", "m", "'", "`", "[", "]", "g'", "g`"].contains(prefix) {
             run(key)
             return true
         }
@@ -341,6 +443,7 @@ final class VimSession {
             && (flags.contains(.option) || flags.contains(.control) || flags.contains(.shift) && key.count > 1)
         {
             flushMapping()
+            if !flags.contains(.control), key.count == 1 { recordKey(key) }
             return false
         }
         if !mapping.isEmpty || config.mappings[mode.mappingMode]?.contains(where: { $0.keys.first == key }) == true
@@ -348,7 +451,10 @@ final class VimSession {
             feed(key)
             return true
         }
-        if mode == .insert { return false }
+        if mode == .insert {
+            recordKey(key)
+            return false
+        }
         run(key)
         return true
     }
@@ -400,6 +506,15 @@ final class VimSession {
 
     private func run(_ key: String) {
         defer { update() }
+        if key == "q", let name = recording, playing.isEmpty, !replaying, mode == .normal,
+            surround == nil, prompt.isEmpty, prefix.isEmpty, op.isEmpty
+        {
+            macros[name] = recorded
+            cancelRecording()
+            clear()
+            return
+        }
+        recordKey(key)
         if !Self.pages.contains(key) {
             editor.vimScroll.stop(finish: true)
             pageColumn = nil
@@ -461,6 +576,8 @@ final class VimSession {
             let waiting = prefix
             prefix = ""
             switch waiting {
+            case "q", "@":
+                macroRegister(key, recording: waiting == "q", times: amount)
             case "m":
                 if let p = project, !p.vimMarks.set(key, at: head, in: p) { notify("Choose a letter for the mark") }
                 clear()
@@ -489,7 +606,7 @@ final class VimSession {
                 guard
                     let range = b.object(key, at: head, around: waiting == "a", count: amount, pairs: editor.pairs)
                 else {
-                    clear()
+                    failedMotion()
                     return
                 }
                 if mode.selecting {
@@ -635,6 +752,8 @@ final class VimSession {
         }
         desiredColumn = nil
         switch key {
+        case "q", "@":
+            if mode == .normal { prefix = key } else { clear() }
         case "v", "V", "<C-v>":
             let next: VimMode = key == "v" ? .visual : (key == "V" ? .visualLine : .visualBlock)
             if mode == next { saveVisualMarks() }
@@ -689,6 +808,10 @@ final class VimSession {
             }
         case "u", "<C-r>":
             clear()
+            guard playing.isEmpty else {
+                stopMacro("Undo and redo are unavailable inside a macro")
+                return
+            }
             let history = editor.history
             for _ in 0..<amount {
                 if key == "u" {
@@ -715,7 +838,7 @@ final class VimSession {
         }
         let b = buffer
         let held = spans.compactMap {
-            VimSurround.Passage($0, in: b, file: editor.fileID, replica: project.replica)
+            VimSurround.Passage($0, in: b, file: editor.fileID, replica: project)
         }
         guard held.count == spans.count else {
             clear()
@@ -758,7 +881,7 @@ final class VimSession {
         var edits = [SourceEdit]()
         var at = 0
         for (i, passage) in passages.enumerated() {
-            guard let edges = passage.resolve(in: b, file: editor.fileID, replica: project.replica) else {
+            guard let edges = passage.resolve(in: b, file: editor.fileID, replica: project) else {
                 notify("Surround cancelled because a delimiter changed")
                 return
             }
@@ -790,7 +913,7 @@ final class VimSession {
             let target = buffer.find(
                 ch, from: head, forward: forward, till: key.lowercased() == "t", count: count, repeating: repeating)
         else {
-            clear()
+            failedMotion()
             return
         }
         desiredColumn = nil
@@ -842,8 +965,8 @@ final class VimSession {
         case "j", "k", "<Up>", "<Down>":
             let direction = ["j", "<Down>"].contains(key) ? 1 : -1
             let dest = max(0, min(b.lastRow, line + direction * n))
-            if dest == line && !op.isEmpty {
-                clear()
+            if dest == line && (!op.isEmpty || !playing.isEmpty) {
+                failedMotion()
                 return
             }
             let column = desiredColumn ?? b.column(head, tab: options.tabStop)
@@ -868,7 +991,7 @@ final class VimSession {
                 linewise = true
             } else {
                 guard let pair = editor.pairs.jump(at: head, before: b.end(line)) else {
-                    clear()
+                    failedMotion()
                     return
                 }
                 let mate = pair.other(at: head)
@@ -905,6 +1028,12 @@ final class VimSession {
                     target = b.end(line)
                 }
             }
+        }
+        if !playing.isEmpty, target == head, !inclusive,
+            ["h", "l", "w", "W", "b", "B", "<Left>", "<Right>", "<BS>", " "].contains(key)
+        {
+            failedMotion()
+            return
         }
         if ["gg", "G", "%", "{", "}"].contains(key), target != head { rememberJump() }
         finishMotion(target, inclusive: inclusive, linewise: linewise)
@@ -1166,7 +1295,7 @@ final class VimSession {
             let at = forward ? b.next(result) : result
             let found = forward ? (find(at, b.length) ?? find(0, b.length)) : (find(0, at) ?? find(0, b.length))
             guard let found else {
-                notify("Pattern not found")
+                stopMacro("Pattern not found")
                 clear()
                 return
             }
@@ -1281,6 +1410,10 @@ final class VimSession {
         switch value {
         case "w", "write": p.saveNow()
         case "q", "quit", "wq", "x":
+            guard playing.isEmpty else {
+                stopMacro("A macro can’t close a paper")
+                return
+            }
             // Flush Coset's journal first. A failed save keeps the view open.
             let file = editor.fileID
             p.saveNow { [weak p] in

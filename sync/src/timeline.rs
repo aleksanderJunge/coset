@@ -146,8 +146,8 @@ impl Step {
         let Some((a, b)) = self.writer.as_ref().zip(next.writer.as_ref()) else {
             return false;
         };
-        self.activity == Activity::Edit
-            && next.activity == Activity::Edit
+        matches!(self.activity, Activity::Edit | Activity::Suggestion)
+            && next.activity == self.activity
             && self.uploader == next.uploader
             && (a.session == b.session || (a.username.is_some() && a.username == b.username))
             && self
@@ -226,11 +226,17 @@ impl Index {
                 {
                     continue;
                 }
+                let writer = self.doc.record_writer(data, &version);
+                let activity = if writer.as_ref().and_then(|w| w.operation) == Some("accept") {
+                    Activity::Accepted
+                } else {
+                    activity
+                };
                 self.steps.push(Step {
                     position,
                     received,
                     uploader,
-                    writer: Authorship::read(data, &version),
+                    writer,
                     version,
                     activity,
                 });
@@ -319,6 +325,11 @@ impl Index {
                         _ if !has_prior => "start",
                         Activity::External => "external",
                         Activity::Restore => "restore",
+                        Activity::Suggestion => "suggest",
+                        Activity::Comment => "discuss",
+                        Activity::Accepted => "accept",
+                        Activity::Closed => "close",
+                        Activity::Reopened => "reopen",
                         _ => operation,
                     };
                     (kind, None, paths)

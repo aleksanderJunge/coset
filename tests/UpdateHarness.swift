@@ -27,7 +27,13 @@ final class UpdateHarness:NSObject,NSApplicationDelegate{
         print("Started",updater.automaticChecks,updater.automaticInstall)
         Timer.scheduledTimer(withTimeInterval:0.1,repeats:true){timer in
             self.ticks+=1
-            if !updater.problem.isEmpty{print("Update failed",updater.problem);exit(2)}
+            if !updater.problem.isEmpty {
+                print("Update failed",updater.problem)
+                timer.invalidate()
+                // Let Sparkle tear down its installer before the next launch.
+                DispatchQueue.main.asyncAfter(deadline:.now()+1) { exit(2) }
+                return
+            }
             if updater.visible && !self.announced {
                 print("Announced",updater.version)
                 self.announced=true

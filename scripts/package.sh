@@ -5,6 +5,14 @@ cd "$(dirname "$0")/.."
 app=.build/Release/Coset.app
 info="$app/Contents/Info.plist"
 repo=https://github.com/petitnau/coset
+source scripts/distribution.sh
+distribution_identity=$(coset_release_identity .build/Release)
+if [[ "$distribution_identity" != - ]]; then
+    coset_verify_distribution "$app" stapled
+elif ! coset_is_adhoc "$app"; then
+    echo "Configure and verify the Developer ID release before packaging." >&2
+    exit 1
+fi
 sparkle=$(scripts/sparkle.sh)
 account=studio.coset.editor
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")
@@ -44,13 +52,14 @@ PY
 swiftc -module-cache-path .build/modules scripts/verify-update.swift -o "$stage/verify-update"
 "$stage/verify-update" "$info" "$stage" "$signature"
 ditto -x -k "$stage/Coset-macOS.zip" "$stage/check"
-codesign --verify --deep --strict "$stage/check/Coset.app"
+codesign --verify --deep --strict --all-architectures "$stage/check/Coset.app"
+if [[ "$distribution_identity" != - ]]; then coset_verify_distribution "$stage/check/Coset.app" stapled; fi
 cmp "$info" "$stage/check/Coset.app/Contents/Info.plist"
 archives=(Coset-macOS.zip appcast.xml)
 if [[ -f "$app/Contents/Helpers/coset-tex" ]]; then
     # Keep the source ZIP out of Sparkle's scan of installable archives.
     lipo "$app/Contents/Helpers/coset-tex" -verify_arch arm64 x86_64
-    cmp typeset/.build/native/coset-tex "$app/Contents/Helpers/coset-tex"
+    scripts/check-worker.sh typeset/.build/native/coset-tex "$app/Contents/Helpers/coset-tex" "$stage/compare"
     python3 -B typeset/Native/source.py
     cp typeset/.build/CosetTypeset-source.zip "$stage/"
     archives+=(CosetTypeset-source.zip)

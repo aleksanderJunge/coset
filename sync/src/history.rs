@@ -351,7 +351,7 @@ impl Index {
                     self.revisions.push(Revision {
                         seq,
                         path: name.clone(),
-                        writer: Authorship::read(data, &point.heads),
+                        writer: self.doc.record_writer(data, &point.heads),
                         local,
                         heads: point.heads,
                         origin,
@@ -373,6 +373,9 @@ impl Index {
             if policy.allowed(&r.path) {
                 if let Some(writer) = &r.writer {
                     versions.insert(writer.change, r.seq);
+                    for h in &writer.accepted_steps {
+                        versions.entry(*h).or_insert(r.seq);
+                    }
                     by_seq.insert(r.seq, (r, writer));
                 }
             }

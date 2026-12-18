@@ -465,7 +465,7 @@ extension VimSurround {
         let left: AnchorPair
         let right: AnchorPair
         let expected: Wrapper
-        init?(_ edges: Edges, in b: VimText, file: String, replica: Replica) {
+        init?(_ edges: Edges, in b: VimText, file: String, replica: SourcePositions) {
             guard NSMaxRange(edges.left) <= edges.right.location, NSMaxRange(edges.right) <= b.length,
                 let a = replica.anchor(file, NSRange(location: edges.left.location, length: 0)),
                 let z = replica.anchor(file, NSRange(location: edges.right.location, length: 0))
@@ -475,7 +475,7 @@ extension VimSurround {
             right = z
             expected = Wrapper(b.text.substring(with: edges.left), b.text.substring(with: edges.right))
         }
-        func resolve(in b: VimText, file: String, replica: Replica) -> Edges? {
+        func resolve(in b: VimText, file: String, replica: SourcePositions) -> Edges? {
             guard file == self.file, let a = replica.resolve(file, left)?.location,
                 let z = replica.resolve(file, right)?.location
             else { return nil }

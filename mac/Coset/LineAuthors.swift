@@ -19,6 +19,7 @@ struct LineContribution {
         var text = "\(author.label) · #\(revision)"
         if operation == "external" { text += " · External save" }
         if operation == "restore" { text += " · Restored content" }
+        if operation == "accept" { text += " · Accepted suggestion" }
         if let recorded { text += " · " + recorded.formatted(date: .abbreviated, time: .shortened) }
         return text
     }
@@ -182,7 +183,11 @@ final class LineAuthorRuler: NSRulerView, NSViewToolTipOwner {
                     self.pending = true
                     return
                 }
-                guard let lines = result["lines"] as? [[Int]], lines.count == source.starts.count else {
+                guard let approved = result["lines"] as? [[Int]] else {
+                    throw CosetError("Line authors are unavailable for this source.")
+                }
+                let lines = p.activeReview?.approvedLines(approved, starts: source.starts) ?? approved
+                guard lines.count == source.starts.count else {
                     throw CosetError("Line authors don’t match the current file.")
                 }
                 var revisions = [Int: LineContribution]()

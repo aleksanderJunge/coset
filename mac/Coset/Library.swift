@@ -15,11 +15,13 @@ enum LibrarySection: String, CaseIterable {
 }
 enum LibrarySheet: Identifiable {
     case new, account
+    case recovery(RecoveryMode)
     case people(WorkspaceProject)
     var id: String {
         switch self {
         case .new: return "new"
         case .account: return "account"
+        case .recovery(let mode): return "recovery-" + mode.rawValue
         case .people(let p): return p.id
         }
     }
@@ -56,6 +58,11 @@ final class ProjectLibrary: ObservableObject {
     static let shared = ProjectLibrary()
     @Published var section = LibrarySection.projects { didSet { if oldValue != section { search = "" } } }
     @Published var sheet: LibrarySheet?
+    weak var recoverySession: RecoverySession?
+    var recovering: Bool {
+        if case .recovery = sheet { return true }
+        return false
+    }
     @Published var search = ""
     @Published var account: Account?
     @Published private(set) var projects = [WorkspaceProject]()
@@ -83,7 +90,13 @@ final class ProjectLibrary: ObservableObject {
         #endif
     }
     var active: Bool { !(account?.username ?? "").isEmpty }
+    var accountStatus: String {
+        if active { return "Account" }
+        if !loaded { return issue.isEmpty ? "Checking Keychain…" : "Account unavailable" }
+        return staged ? "Activation pending" : "Not activated"
+    }
     var username: String { account?.username ?? "" }
+    var canRestore: Bool { loaded && !loading && account == nil && !busy }
     var staged: Bool { !(account?.pendingKey ?? "").isEmpty }
     var pending: [WorkspaceProject] { projects.filter(\.pending).sorted { $0.invited > $1.invited } }
     var mine: [WorkspaceProject] { projects.filter { !$0.pending } }
@@ -106,6 +119,7 @@ final class ProjectLibrary: ObservableObject {
             return
         }
         loading = true
+        issue = ""
         Task {
             defer { loading = false }
             do {
@@ -136,6 +150,7 @@ final class ProjectLibrary: ObservableObject {
     }
 
     @MainActor func requestNew() {
+        guard !recovering else { return }
         section = .projects
         if active {
             sheet = .new
@@ -168,6 +183,44 @@ final class ProjectLibrary: ObservableObject {
             newWhenReady = false
         }
     }
+    /// An authenticated preview has no side effects. Check again at the
+    /// point of explicit confirmation, then add a new Keychain item only.
+    @MainActor func restoreAccount(_ candidate: Account) async throws {
+        guard canRestore, candidate.activated else {
+            throw CosetError("This Mac already has an account or a pending activation. Nothing was replaced.")
+        }
+        busy = true
+        defer { busy = false }
+        try await DirectoryClient(candidate).confirmRecovery()
+        try Task.checkCancellation()
+        guard account == nil, loaded else { throw CosetError("The account on this Mac changed. Reopen Projects.") }
+        try await Task.detached(priority: .userInitiated) { try AccountStore.addRestored(candidate) }.value
+        account = candidate
+        issue = ""
+        unavailable = ""
+        info = ""
+        search = ""
+        section = .projects
+        newWhenReady = false
+        // Restore never opens or changes a working folder. Existing
+        // bookmarks still have to pass the usual directory identity check.
+        locations = cached(".locations", [:])
+        projects = []
+        markRecoveryVerified(candidate)
+    }
+
+    private var recoveryCheckKey: String? {
+        guard let account, account.activated, let key = try? account.publicKey else { return nil }
+        return "recovery.checked.v1." + Data(key.utf8).cosetHash
+    }
+    var recoveryChecked: Date? {
+        recoveryCheckKey.flatMap { prefs.object(forKey: $0) as? Date }
+    }
+    func markRecoveryVerified(_ candidate: Account) {
+        guard account?.matches(candidate) == true, let key = recoveryCheckKey else { return }
+        prefs.set(Date(), forKey: key)
+    }
+
     @MainActor func refresh() {
         guard let api = client, !busy else { return }
         if refreshing {

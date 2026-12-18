@@ -50,10 +50,32 @@ struct ProjectFile: Identifiable, Hashable {
     }
 }
 
+protocol SourcePositions {
+    func anchor(_ id: String, _ range: NSRange) -> AnchorPair?
+    func resolve(_ id: String, _ mark: AnchorPair?) -> NSRange?
+}
+
+struct ReviewPin: Equatable, Codable {
+    let thread: String
+    let offset: Int
+}
+
 struct AnchorPair: Equatable, Codable {
     let a: String
     let b: String
+    var first: ReviewPin?
+    var last: ReviewPin?
+
     init(_ v: JSON) {
+        func pin(_ key: String) -> ReviewPin? {
+            let item = v.obj(key)
+            guard !item.str("thread").isEmpty, let offset = item["offset"] as? Int,
+                (0...65536).contains(offset)
+            else { return nil }
+            return ReviewPin(thread: item.str("thread"), offset: offset)
+        }
+        first = pin("first")
+        last = pin("last")
         a = v.str("a")
         b = v.str("b")
     }
@@ -70,7 +92,7 @@ extension Data {
 }
 
 /// UI-thread replica. No I/O, locks or networking on the edit path.
-final class Replica {
+final class Replica: SourcePositions {
     private let core = coset_create()
     private var writer = ""
     deinit { coset_destroy(core) }

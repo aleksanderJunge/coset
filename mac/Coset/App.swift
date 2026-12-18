@@ -34,12 +34,33 @@ enum Application {
     }
 }
 
+/// SwiftUI's multiline text field can handle Escape as a completion
+/// command before onExitCommand sees it. Only intercept an unmodified
+/// Escape in the actual comment or reply field. Vim, other inputs, sheets
+/// and an active input method keep their own event handling.
+private final class EditorWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53,
+            event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+            attachedSheet == nil, let project = (windowController as? ProjectWindow)?.project,
+            project.suggestionPanel != nil, let area = project.reviewInputArea, area.window === self,
+            let field = firstResponder as? NSTextView, !(field is SourceView), field.window === self,
+            !field.hasMarkedText(),
+            area.convert(area.bounds, to: nil).intersects(field.convert(field.visibleRect, to: nil))
+        {
+            project.closeReview()
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+
 final class ProjectWindow: NSWindowController, NSWindowDelegate {
     let project: Project
     init(_ p: Project) {
         project = p
         let size = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
-        let w = NSWindow(
+        let w = EditorWindow(
             contentRect: NSRect(
                 x: 0, y: 0, width: min(1540, max(960, size.width - 78)),
                 height: min(1040, max(610, size.height - 64))),
@@ -55,13 +76,12 @@ final class ProjectWindow: NSWindowController, NSWindowDelegate {
         w.titlebarAppearsTransparent = true
         w.isReleasedWhenClosed = false
         w.isMovableByWindowBackground = false
-        w.minSize = NSSize(width: 930, height: 575)
         w.tabbingMode = .disallowed
         w.delegate = self
         w.setFrameAutosaveName("Coset editor")
         p.window = w
-        let host = NSHostingView(rootView: Workspace(p: p))
-        host.sizingOptions = []
+        let host = NSHostingView(rootView: Workspace(p: p).frame(minWidth: 930, minHeight: 575))
+        host.sizingOptions = [.minSize]
         host.safeAreaRegions = []
         w.contentView = host
         w.center()
@@ -170,13 +190,14 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         installMenus()
         Updates.shared.canRestart = { [weak self] in
             guard let self else { return false }
-            if ProjectLibrary.shared.busy {
+            if ProjectLibrary.shared.busy || ProjectLibrary.shared.recovering {
                 self.libraryWindow?.makeKeyAndOrderFront(nil)
                 return false
             }
             if let p = self.windows.map(\.project)
                 .first(where: {
-                    $0.dirty || $0.exporting || $0.git.busy || $0.switchingBranch || $0.editor?.hasMarkedText() == true
+                    $0.dirty || $0.exporting || $0.git.busy || $0.switchingBranch
+                        || $0.editor?.hasMarkedText() == true
                         || !$0.syncError.isEmpty
                 })
             {
@@ -222,6 +243,10 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         p.close { self.closing.leave() }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let session = ProjectLibrary.shared.recoverySession, session.deferQuit() {
+            if !Application.testing { libraryWindow?.makeKeyAndOrderFront(nil) }
+            return .terminateCancel
+        }
         quitting = true
         for w in windows { close(w.project) }
         closing.notify(queue: .main) { sender.reply(toApplicationShouldTerminate: true) }
@@ -269,7 +294,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             guard access == nil else { return nil }
             if !Application.testing {
                 existing.showWindow(nil)
-                libraryWindow?.orderOut(nil)
+                if !ProjectLibrary.shared.recovering { libraryWindow?.orderOut(nil) }
             }
             if let file, let match = existing.project.byPath(file) { existing.project.select(match.id) }
             return existing.project
@@ -293,7 +318,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         } else {
             controller.showWindow(nil)
             controller.window?.makeKeyAndOrderFront(nil)
-            libraryWindow?.orderOut(nil)
+            if !ProjectLibrary.shared.recovering { libraryWindow?.orderOut(nil) }
         }
         return p
     }
@@ -340,7 +365,10 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         if panel.runModal() == .OK, let url = panel.url { handleURL(url) }
     }
     func addFiles(_ p: Project) {
-        guard !p.checkoutBlocked else { p.notify(p.syncError); return }
+        guard !p.checkoutBlocked else {
+            p.notify(p.syncError)
+            return
+        }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.prompt = "Add Files"
@@ -378,7 +406,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         case "newLocal": newLocalPaper()
         case "settings" where current == nil:
             showProjects()
-            ProjectLibrary.shared.sheet = .account
+            if !ProjectLibrary.shared.recovering { ProjectLibrary.shared.sheet = .account }
         case "undo" where current == nil, "redo" where current == nil:
             if action == "undo" {
                 NSApp.keyWindow?.firstResponder?.undoManager?.undo()
@@ -393,6 +421,13 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         default:
             guard let p = current else { return }
             guard !p.switchingBranch else { return }
+            if p.suggestionPanel != nil, let input = p.window?.firstResponder as? NSTextView,
+                !(input is SourceView), ["comment", "bold", "emph", "math", "complete"].contains(action)
+            {
+                // Never send a formatting shortcut from a proposed edit to the live paper.
+                p.notify("Focus the source to edit the live file")
+                return
+            }
             switch action {
             case "newFile":
                 p.targetID = ""
@@ -418,6 +453,11 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             case "find": find(p)
             case "search": p.choosePane(.search)
             case "comment": p.editor?.toggleComment()
+            case "suggest": p.setSuggesting(!p.suggesting)
+            case "reviewComment": p.composeComment()
+            case "suggestions": p.openSuggestions()
+            case "nextSuggestion": p.stepReview(1)
+            case "previousSuggestion": p.stepReview(-1)
             case "emph": p.editor?.wrap("emph")
             case "bold": p.editor?.wrap("textbf")
             case "math": p.editor?.wrap("$")
@@ -517,6 +557,8 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         add(edit, "Find in Project…", "search", "f", [.command, .shift])
         add(edit, "Complete", "complete", " ", [.control, .option])
         add(edit, "Comment Selection", "comment", "/")
+        add(edit, "Toggle Suggesting", "suggest", "k", [.command, .shift])
+        add(edit, "Add Comment…", "reviewComment", "k", [.command, .option])
         add(edit, "Bold", "bold", "b")
         add(edit, "Emphasis", "emph", "i")
         add(edit, "Inline Math", "math", "m", [.option, .command])
@@ -533,6 +575,9 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         add(view, "Source and PDF", "split", "2")
         add(view, "PDF Only", "preview", "3")
         add(view, "Source Control", "git", "g", [.control, .command])
+        add(view, "Suggestions", "suggestions")
+        add(view, "Next Suggestion or Comment", "nextSuggestion", "\u{f701}", [.control, .command])
+        add(view, "Previous Suggestion or Comment", "previousSuggestion", "\u{f700}", [.control, .command])
         add(view, "Show Line Authors", "lineAuthors", "a", [.control, .command])
         add(view, "Inspect Line Changes…", "inspectLine", "i", [.control, .command])
         add(view, "Larger Text", "increase", "=")

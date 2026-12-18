@@ -2,6 +2,20 @@ import AppKit
 import PDFKit
 import SwiftUI
 
+// PDFKit also asks the page to draw directly when a view leaves the
+// hierarchy. A queued tile can outlive its document and has no current
+// surface at that point. Avoid sending it back into the PDF renderer.
+final class PaperPage: PDFPage {
+    override func draw(with box: PDFDisplayBox, to context: CGContext) {
+        guard let owner = document else { return }
+        withExtendedLifetime(owner) { super.draw(with: box, to: context) }
+    }
+}
+private final class PaperPages: NSObject, PDFDocumentDelegate {
+    static let shared = PaperPages()
+    func classForPage() -> AnyClass { PaperPage.self }
+}
+
 final class PaperView: PDFView {
     weak var project: Project?
     private(set) var displayed: Data?
@@ -111,26 +125,24 @@ final class PaperView: PDFView {
         fitWidth = false
         super.magnify(with: event)
     }
-    func replace(_ data: Data?, at position: Reading? = nil) {
-        guard data != displayed else { return }
-        guard let data, let doc = PDFDocument(data: data), doc.pageCount > 0 else {
-            if data == nil {
-                let retiring = document
-                document = nil
-                displayed = nil
-                report()
-                // PDFKit's outstanding tiles hold their document weakly.
-                // Clear the view immediately, but keep the owner alive
-                // while the last display transactions drain on a reset.
-                if let retiring {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        withExtendedLifetime(retiring) {}
-                    }
-                }
-            }
-            return
+    /// PDFKit may still have queued tiles when a preview leaves the hierarchy.
+    /// Drop its callbacks, but never clear the document out from under them.
+    func retire() {
+        tileDrawn = nil
+        project = nil
+        removeFromSuperview()
+        guard let retiring = document else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            withExtendedLifetime(retiring) {}
         }
-        let previous = position ?? (document == nil ? nil : reading)
+    }
+
+    /// Each view is bound to one PDF for its entire life. A tile callback
+    /// on a background queue must always see the document for its page.
+    func load(_ data: Data?, at previous: Reading? = nil) {
+        guard document == nil, let data, let doc = PDFDocument(data: data) else { return }
+        doc.delegate = PaperPages.shared
+        guard doc.pageCount > 0 else { return }
         applying = true
         displayed = data
         document = doc
@@ -178,10 +190,11 @@ final class PaperView: PDFView {
         flash.wantsLayer = true
         flash.layer?.backgroundColor = NSColor.coset.withAlphaComponent(0.19).cgColor
         addSubview(flash)
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 1.1
-            flash.animator().alphaValue = 0
-        }) { flash.removeFromSuperview() }
+        NSAnimationContext.runAnimationGroup(
+            { ctx in
+                ctx.duration = 1.1
+                flash.animator().alphaValue = 0
+            }, completionHandler: { flash.removeFromSuperview() })
     }
     override func mouseDown(with event: NSEvent) {
         (superview as? PaperStack)?.surface.clear()
@@ -215,12 +228,14 @@ struct AssetViewer: NSViewRepresentable {
         let id = NSUserInterfaceItemIdentifier(url.path + ":" + String(revision))
         guard v.identifier != id else { return }
         v.identifier = id
-        v.subviews.forEach { $0.removeFromSuperview() }
+        for child in v.subviews {
+            if let pdf = child as? PaperView { pdf.retire() } else { child.removeFromSuperview() }
+        }
         let child: NSView
         if url.pathExtension.lowercased() == "pdf" {
             let pdf = PaperView(frame: v.bounds)
             pdf.configure(nil)
-            pdf.replace(try? Data(contentsOf: url))
+            pdf.load(try? Data(contentsOf: url))
             child = pdf
         } else if let image = NSImage(contentsOf: url) {
             let img = NSImageView(frame: v.bounds)

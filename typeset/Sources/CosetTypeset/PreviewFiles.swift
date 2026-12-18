@@ -37,20 +37,24 @@ enum PreviewFiles {
         try data.write(to: url, options: .atomic)
     }
 
-    /// A regular pass has already told us the files TeX actually opened.
-    /// Limit lookups to those packages. Missing dependencies trigger a normal
-    /// build. Never write through a link to the system TeX distribution.
-    static func index(_ paths: [String], in folder: URL) throws {
+    /// Keep the recorded inputs first. A font from the sample cannot shadow
+    /// a dependency of the real paper, even on a case-insensitive volume.
+    /// Never write through a link to the system TeX distribution.
+    static func index(_ paths: [String], fonts: [String] = [], in folder: URL) throws {
         let fm = FileManager.default
         let lookups = folder.appendingPathComponent("CosetLookups")
         try fm.createDirectory(at: lookups, withIntermediateDirectories: false)
         var files: [String: URL] = [:]
-        for path in Set(paths) where path.hasPrefix("/usr/local/texlive/") {
+        var names = Set<String>()
+        let required = Set(paths)
+        let extra = Set(fonts).subtracting(required)
+        for path in Array(required) + extra.sorted() where path.hasPrefix("/usr/local/texlive/") {
             let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
             let name = file.lastPathComponent
             guard file.path.hasPrefix("/usr/local/texlive/"), !name.hasPrefix("."), name != "texmf.cnf",
                 (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             else { continue }
+            if !names.insert(name.lowercased()).inserted && extra.contains(path) { continue }
             if let other = files[name], file != other { throw TypesetError("Ambiguous TeX dependency.") }
             files[name] = file
         }

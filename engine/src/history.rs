@@ -221,6 +221,12 @@ const NAME: &str = "coset/name/1 ";
 pub(crate) const EXTERNAL: &str = "coset/external/1";
 pub(crate) const RESTORE: &str = "coset/restore/1";
 const STRUCTURE: &str = "coset/files/1";
+pub(crate) const SUGGEST: &str = "coset/suggest/1";
+pub(crate) const DISCUSS: &str = "coset/discuss/1";
+pub(crate) const ACCEPT: &str = "coset/accept/1";
+pub(crate) const APPROVAL: &str = "coset/approved-by/1";
+pub(crate) const CLOSE: &str = "coset/close/1";
+pub(crate) const REOPEN: &str = "coset/reopen/1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bookmark {
@@ -249,6 +255,11 @@ pub enum Activity {
     Structure,
     External,
     Restore,
+    Suggestion,
+    Comment,
+    Accepted,
+    Closed,
+    Reopened,
     Named(Bookmark),
 }
 impl Activity {
@@ -258,6 +269,11 @@ impl Activity {
                 Some(EXTERNAL) => return Self::External,
                 Some(RESTORE) => return Self::Restore,
                 Some(STRUCTURE) => return Self::Structure,
+                Some(SUGGEST) => return Self::Suggestion,
+                Some(DISCUSS) => return Self::Comment,
+                Some(ACCEPT) => return Self::Accepted,
+                Some(CLOSE) => return Self::Closed,
+                Some(REOPEN) => return Self::Reopened,
                 Some(message) if change.is_empty() && message.len() <= 20_000 => {
                     if let Some(value) = message.strip_prefix(NAME) {
                         if let Ok(bookmark) = serde_json::from_str::<Bookmark>(value) {

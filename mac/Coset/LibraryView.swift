@@ -31,6 +31,7 @@ struct LibraryView: View {
                 switch kind {
                 case .new: NewProjectSheet(library: library)
                 case .account: AccountSheet(library: library)
+                case .recovery(let mode): RecoverySheet(mode: mode, library: library)
                 case .people(let project):
                     PeoplePanel(library: library, project: project, editor: nil) { library.sheet = nil }
                 }
@@ -90,7 +91,7 @@ struct LibraryView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(library.active ? "@" + library.username : "Account").fontWeight(.semibold).lineLimit(1)
-                        Text(library.active ? "Account" : "Not activated")
+                        Text(library.accountStatus)
                             .font(.system(size: 11)).foregroundStyle(Paint.faint)
                     }
                     Spacer(minLength: 0)

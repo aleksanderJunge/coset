@@ -1,4 +1,5 @@
 import AppKit
+import CosetTypeset
 import PDFKit
 import SwiftUI
 
@@ -110,6 +111,7 @@ extension QA {
         b.pendingName = "hilbert"
         b.pendingKey = keyB
         let writer = DirectoryClient(try await DirectoryClient(b).register())
+        try await checkAccountRecovery(library, window: w, other: writer.account)
         let title = "Cosets and index"
         let body = try String(contentsOf: example.appendingPathComponent("main.tex"), encoding: .utf8)
         let paper = try await library.create(name: title, body: body)
@@ -135,12 +137,16 @@ extension QA {
             alice.synced && alice.byPath("main.tex") != nil && library.locations[paper.id]?.url != nil
         }
         try require(alice.displayName == "noether", "First window lost its username")
+        alice.sharing(["op": "pause"])
+        try await wait("pause before importing figures") { alice.paused }
         let remaining = try FileManager.default.contentsOfDirectory(at: example, includingPropertiesForKeys: nil)
         for file in remaining where file.lastPathComponent != "main.tex" {
             try FileManager.default.copyItem(at: file, to: path.appendingPathComponent(file.lastPathComponent))
         }
         alice.saveNow()
         try await wait("full sample") { alice.files.count == 5 && alice.pageCount == 2 }
+        try await checkRecoveryUploads(library, project: alice)
+        if ProcessInfo.processInfo.environment["COSET_TEST_ACCOUNT_ONLY"] == "1" { return }
         library.refresh()
         try await wait("account refresh") { !library.refreshing }
         try await Task.sleep(nanoseconds: 350_000_000)
@@ -245,6 +251,13 @@ extension QA {
                 && bob.unsent == 0
         }
         output("PASS  Local guest edit to primary PDF in \(Int(Date().timeIntervalSince(began)*1000)) ms")
+        if ProcessInfo.processInfo.environment["COSET_TEST_SUGGESTIONS"] == "1" {
+            try await checkSuggestions(alice, bob, writer, guestEditor)
+            if ProcessInfo.processInfo.environment["COSET_TEST_REVIEW_SCALE"] == "1" {
+                try await checkReviewScale(alice, bob, writer, guestEditor)
+            }
+            return
+        }
         logPosition(alice, "After remote edit")
         try require(abs(before.y - writer.visibleRect.minY) < 1.5, "Source scroll jumped after remote change.")
         let paperAfter = alice.preview?.documentView?.enclosingScrollView?.contentView.bounds.origin.y ?? 0
@@ -337,6 +350,7 @@ extension QA {
         try await checkVim(alice, bob, writer, guestEditor)
         try alice.remove(scratch)
         try await wait("delete note") { bob.file(scratch) == nil }
+        try await checkSuggestions(alice, bob, writer, guestEditor)
         try await checkLiveBranches(alice, bob, writer, guestEditor)
         alice.select(alice.masterID)
         writer.replace(NSRange(location: 0, length: 0), with: "% saved before quitting\n")
@@ -492,6 +506,34 @@ extension QA {
         press("gg0ijk<Esc>")
         try require(writer.string.hasPrefix("jkj "), "Disabled mapping still intercepted typing")
         settings.set(settings.files[0], enabled: true)
+        content("one\ntwo\nthree\nfour")
+        press("qaAq!jk")
+        try require(alice.vimStatus.input.contains("recording @a"), "No macro recording indicator")
+        press("j0q")
+        try check(writer.string, "oneq!\ntwo\nthree\nfour", "macro recording")
+        try require(!alice.vimStatus.input.contains("recording"), "Macro recording didn't stop")
+        press("2@a")
+        try check(writer.string, "oneq!\ntwoq!\nthreeq!\nfour", "counted macro with mapped escape")
+        press("u")
+        try check(writer.string, "oneq!\ntwo\nthree\nfour", "macro undo group")
+        press("ggj0@@")
+        try check(writer.string, "oneq!\ntwoq!\nthree\nfour", "repeat macro")
+        press("G0@a")
+        try check(writer.string, "oneq!\ntwoq!\nthree\nfourq!", "macro stops at end")
+        content("a\nb\nc")
+        press("qbIβ<Esc>qqBA!<Esc>jq")
+        press("0@b")
+        try check(writer.string, "βa!\nβb!\nc", "append to macro")
+        press("qc@bqgg0@c")
+        try check(writer.string, "ββa!!\nβb!\nβc!", "nested macro")
+        content("x\ny")
+        press("qd@dq@d")
+        try check(writer.string, "x\ny", "recursive macro guard")
+        press("qeA.<Esc>jqgg09@e")
+        try check(writer.string, "x..\ny.", "stop after failed motion")
+        try await wait("Macro edits arrive in the remote editor") { guest.string == writer.string }
+        try require(bob.vimStatus.input.isEmpty, "A macro leaked to the other writer")
+        output("PASS  Vim macros, mapping, literal q, append, counts, repeat, nested playback, guard and undo")
         output(
             "PASS  Vim counts, paste, text objects, search, Unicode, dot repeat, indentation, comments and mapping timeouts"
         )
@@ -658,8 +700,10 @@ extension QA {
         timing = BuildTiming()
         try require(timing.delay(remote: true, warm: true, now: 1) == 0.62, "Warm cache split a remote edit")
         timing = BuildTiming()
-        try require(timing.delay(remote: false, warm: true, page: true, now: 1) == 0.15, "No full build after a pause")
-        try require(timing.delay(remote: false, warm: true, page: true, now: 2) == 0, "Full build starved behind pages")
+        try require(
+            timing.delay(remote: false, warm: true, page: true, now: 1) == 0.15, "No full build after a pause")
+        try require(
+            timing.delay(remote: false, warm: true, page: true, now: 2) == 0, "Full build starved behind pages")
         timing = BuildTiming()
         try require(
             timing.delay(remote: false, warm: true, page: true, resumeNow: true, now: 1) == 0.02,
@@ -715,6 +759,7 @@ extension QA {
             to: .init(origin: CGPoint(x: 55, y: 765), size: first.bounds.size, scale: first.scaleFactor, fit: false)
         )
         let reading = first.reading
+        try require(first.document?.page(at: 0) is PaperPage, "Detached PDF tiles lack a document guard")
         view.update(three)
         view.update(four)
         try await wait("coalesced PDF replacements", timeout: 7) {
@@ -730,9 +775,49 @@ extension QA {
             "Unready PDF swaps, drawn \(view.readySwaps) fallback \(view.fallbackSwaps)")
         view.update(four)
         try require(view.staging == nil, "Same PDF was reloaded")
+        let prior = view.front
+        let paperBeforeReset = prior.document
         view.update(two)
+        let staging = view.staging
         view.update(nil)
         try require(view.front.document == nil && view.staging == nil, "Master reset retained stale pages")
+        try require(
+            prior !== view.front && prior.superview == nil && prior.document === paperBeforeReset
+                && prior.project == nil && staging?.superview == nil && staging?.tileDrawn == nil
+                && staging?.document != nil && project.preview === view.front,
+            "A pending tile lost its document on reset")
+        let empty = view.front
+        view.update(nil)
+        try require(empty === view.front, "Repeated empty previews allocated another PDF view")
+        view.update(one)
+        try require(
+            view.front.document !== paperBeforeReset && view.front.displayed == one
+                && prior.document === paperBeforeReset, "A delayed preview could draw over the new branch")
+        let hidden = PaperStack(project: project)
+        hidden.update(three)
+        let offscreen = hidden.front
+        hidden.update(four)
+        try require(
+            offscreen !== hidden.front && offscreen.displayed == three && hidden.front.displayed == four
+                && offscreen.document?.pageCount == 4,
+            "An offscreen replacement reused a preview that may have outstanding tiles")
+        // Rapidly switch back through many masters. Neither a canceled open
+        // nor the first result of the final master may reappear later.
+        let rapid = PaperStack(project: project)
+        for _ in 0..<20 {
+            rapid.update(one)
+            rapid.update(nil)
+            rapid.update(nil)
+            try require(rapid.front.document == nil && rapid.staging == nil, "A reset showed another draft")
+        }
+        rapid.update(two)
+        rapid.update(four)
+        try require(rapid.front.document == nil, "A burst of resets kept opening throwaway PDFs")
+        try await wait("most recent paper after repeated resets", timeout: 3) {
+            rapid.front.displayed == four && rapid.front.document?.pageCount == 4 && rapid.staging == nil
+        }
+        output("PASS  Rapid master resets open only the latest pending preview")
+        output("PASS  Each displayed, staged and offscreen PDF keeps its own document across resets")
         output("PASS  PDF tile coverage, double buffering, zoom, mid-build scrolling and burst coalescing")
     }
 }
@@ -1437,6 +1522,782 @@ extension QA {
         try await checkCheckout(alice, writer, guest, window)
     }
 
+    @MainActor static func checkSuggestions(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView
+    ) async throws {
+        alice.select(alice.masterID)
+        bob.select(bob.masterID)
+        try await wait("review initial state") {
+            alice.synced && bob.synced && writer.string == guest.string && !writer.string.isEmpty
+        }
+        let original = writer.string
+        let title = "Cosets and partitions"
+        let newTitle = "Cosets, partitions and index"
+        let url = alice.root.appendingPathComponent("main.tex")
+        let r = (original as NSString).range(of: title)
+        try require(r.location != NSNotFound, "Missing title for suggestion")
+        let proposed = original.replacingOccurrences(of: title, with: newTitle)
+        let otherURL = bob.root.appendingPathComponent("main.tex")
+        let name = alice.activeID
+        func onDisk(_ value: String) -> Bool {
+            (try? String(contentsOf: url, encoding: .utf8)) == value
+                && (try? String(contentsOf: otherURL, encoding: .utf8)) == value
+        }
+        func shot(_ editor: SourceView, _ name: String) {
+            guard let scroll = editor.enclosingScrollView, let view = editor.window?.contentView else { return }
+            let area = scroll.convert(scroll.bounds, to: view)
+            let h = view.bounds.height - 54 - 28
+            capture(
+                view, in: NSRect(x: area.minX, y: view.isFlipped ? 54 : 28, width: area.width, height: h).integral,
+                name)
+        }
+        func pending(_ p: Project) throws -> Suggestion {
+            guard let item = p.suggestions.first(where: \.pending) else {
+                throw CosetError("Expected an open suggestion")
+            }
+            return item
+        }
+        func toggle(_ p: Project, _ on: Bool) {
+            p.setSuggesting(on)
+            p.window?.makeFirstResponder(p.editor)
+        }
+        alice.setReviewView(.suggestions)
+        bob.setReviewView(.suggestions)
+        toggle(alice, true)
+        writer.setSelectedRange(r)
+        writer.insertText("Cosets", replacementRange: r)
+        try require(
+            writer.isEditable && alice.suggestionPanel == nil && alice.suggesting
+                && writer.string.contains("{Cosets}"), "No inline editing")
+        try await wait("first tracked word visible live") {
+            guest.string == writer.string && bob.openSuggestionsCount == 1
+        }
+        let first = try pending(bob)
+        try require(
+            bob.unreadReviewIDs.contains(first.id) && !alice.unreadReviewIDs.contains(first.id),
+            "Wrong author for the unread indicator")
+        bob.showSuggestion(first)
+        try require(!bob.unreadReviewIDs.contains(first.id), "Opened review still unread")
+        let scope = (bob.remote?.id ?? bob.sync.str("room")) + "/" + bob.liveID
+        let restored = ReviewInbox()
+        try require(
+            restored.refresh([first], scope: scope, viewer: bob.sync.str("username")).isEmpty
+                && restored.refresh([first], scope: scope + "other", viewer: bob.sync.str("username")) == [first.id]
+                && restored.refresh([first], scope: scope, viewer: "different") == [first.id],
+            "Read indicators crossed branches or accounts")
+        bob.setReply("Would the shorter title work?", for: first, branch: bob.liveID)
+        for c in ", partitions and indox" {
+            writer.insertText(String(c), replacementRange: writer.selectedRange())
+        }
+        let fix = (writer.string as NSString).range(of: "indox")
+        try require(fix.location != NSNotFound, "Lost a consecutive replacement")
+        writer.replace(NSRange(location: fix.location + 3, length: 1), with: "e")
+        try require(
+            writer.string == proposed && alice.openSuggestionsCount == 1, "A typing burst must be one replacement")
+        try await wait("two proposed previews with accepted files still on disk", timeout: 17) {
+            guest.string == proposed && bob.openSuggestionsCount == 1 && bob.synced && alice.synced
+                && onDisk(original)
+                && alice.preview?.document?.page(at: 0)?.string?.contains(newTitle) == true
+                && bob.preview?.document?.page(at: 0)?.string?.contains(newTitle) == true
+        }
+        let row = try pending(bob)
+        try require(
+            row.note.author == "@noether" && row.id == first.id && row.replacement == newTitle
+                && row.version != first.version && alice.sources[name] == original && bob.sources[name] == original,
+            "Thread changed identity")
+        var refused = false
+        do { try bob.reviewSuggestion(first, .accept) } catch { refused = true }
+        try require(refused && onDisk(original), "A stale review accepted the next revision")
+        try require(
+            bob.reviewChanged(row)
+                && bob.reviewNotebook.find(row.id, bob.liveID)?.text == "Would the shorter title work?",
+            "A revision silently replaced an actively reviewed draft")
+        try require(bob.unreadReviewIDs.contains(row.id), "Missed a live revision")
+        bob.confirmReview(row)
+        try require(!bob.unreadReviewIDs.contains(row.id), "Review Latest did not clear unread")
+        refused = false
+        do { try bob.reviewSuggestion(row, .close) } catch { refused = true }
+        try require(refused && !bob.reviewChanged(row) && row.replies.isEmpty, "Lost or posted a private reply")
+        bob.closeReview()
+        guard let unsent = bob.reviewNotebook.find(row.id, bob.liveID) else {
+            throw CosetError("Lost a reply on close")
+        }
+        try checkReviewNotebook(unsent)
+        bob.openDraft(unsent)
+        try require(
+            bob.currentSuggestion?.id == row.id && alice.reviewNotebook.items(alice.liveID).isEmpty,
+            "Draft leaked to another writer")
+        bob.setReply("", for: row, branch: bob.liveID)
+        bob.closeReview()
+        output("PASS  Revised wording pauses review and preserves the reviewer’s unsent reply")
+        let area = NSRange(location: r.location + 3, length: 4)
+        writer.setSelectedRange(area)
+        try await wait("presence in tracked text") { guest.remoteSelections.first?.1 == area }
+        writer.setSelectedRange(NSRange(location: r.location + newTitle.utf16.count, length: 0))
+        writer.restore(.zero)
+        guest.restore(.zero)
+        try await Task.sleep(nanoseconds: 240_000_000)
+        try require(!writer.reviewDrawing.deletedRects.isEmpty, "No struck deletion was laid out")
+        shot(writer, "Suggest")
+        guard let ghost = guest.reviewDrawing.deletedRects.first,
+            guest.reviewHit(at: NSPoint(x: ghost.midX, y: ghost.midY))?.id == row.id
+        else { throw CosetError("Deletion cannot be reviewed in place") }
+        bob.setReviewView(.original)
+        try await wait("independent approved source and PDF") {
+            guest.string == original && writer.string == proposed && guest.reviewDrawing.deletedRects.isEmpty
+                && bob.preview?.document?.page(at: 0)?.string?.contains(title) == true
+        }
+        bob.setReviewView(.proposed)
+        try require(
+            guest.string == proposed && guest.reviewDrawing.deletedRects.isEmpty,
+            "Clean view should hide change ink")
+        bob.setReviewView(.suggestions)
+        try require(
+            guest.string == proposed && !guest.reviewDrawing.deletedRects.isEmpty, "Missing inline deletion")
+        guest.replace(area, with: "oops")
+        bob.notice = ""
+        try require(
+            guest.string == proposed && onDisk(original), "Editing mode modified another writer's pending text")
+        alice.composeComment()
+        guard case .thread(let parent) = alice.suggestionPanel, parent == row.id else {
+            throw CosetError("Missing linked comment")
+        }
+        try await wait("reply shortcut focused the discussion field", timeout: 3) {
+            guard let target = alice.window?.firstResponder as? NSTextView else { return false }
+            return target !== writer && target.isEditable
+        }
+        guard let owner = alice.window, let field = owner.firstResponder as? NSTextView,
+            let escape = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: owner.windowNumber,
+                context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false,
+                keyCode: 53)
+        else { throw CosetError("Reply field lost focus") }
+        let privateText = "Unsent thought"
+        field.insertText(privateText, replacementRange: field.selectedRange())
+        try await wait("reply typing reached the private notebook", timeout: 3) {
+            alice.reviewNotebook.find(row.id, alice.liveID)?.text == privateText
+        }
+        owner.sendEvent(escape)
+        do {
+            try await wait("Escape closes the discussion and returns to the source", timeout: 3) {
+                alice.suggestionPanel == nil && owner.firstResponder === writer
+            }
+        } catch {
+            output(
+                "INFO  After Escape panel open \(alice.suggestionPanel != nil), key \(owner.isKeyWindow), field \(owner.firstResponder === field), source \(owner.firstResponder === writer)"
+            )
+            shot(writer, "EscapeFocus")
+            throw error
+        }
+        try require(
+            alice.reviewNotebook.find(row.id, alice.liveID)?.text == privateText
+                && bob.currentSuggestion?.replies.isEmpty != false && writer.string == proposed,
+            "Escape posted an unsent reply or changed the source")
+        alice.composeComment()
+        try await wait("Reply field restores private text", timeout: 3) {
+            guard let target = owner.firstResponder as? NSTextView, target !== writer else { return false }
+            return target.string == privateText
+        }
+        try await checkReplyFocus(alice, writer, row, initial: privateText, window: owner, escape: escape)
+        alice.setReply("", for: row, branch: alice.liveID)
+        output("PASS  Reply focus, native typing, Escape, source focus and private draft restore")
+        let choices = await alice.mentionChoices()
+        try require(
+            choices.verified && choices.names == ["hilbert"], "Mention picker did not match paper membership")
+        let tokens = ReviewMention.parse(
+            #"(@Hilbert), @ada_1. 🎓 @noether! a@hilbert.io /@noether \@hilbert @@ada @a @ab @noetherλ @noether.edu"#
+        )
+        try require(
+            tokens.map(\.username) == ["hilbert", "ada_1", "noether"]
+                && ReviewMention.address("hilbert", in: "Perhaps @") == "Perhaps @hilbert "
+                && ReviewMention.address("hilbert", in: "Hi @Hilbert!") == "Hi @Hilbert!",
+            "Mentions confused email, a TeX command, Unicode, a partial username or a duplicate")
+        let question = ReviewMention.address("hilbert", in: "Could the title mention the index as well?")
+        try alice.reviewSuggestion(try pending(alice), .reply, comment: question)
+        alice.suggestionPanel = nil
+        try await wait("author comment") { bob.suggestions.first(where: \.pending)?.replies.count == 1 }
+        let mentions = ReviewFilter(scope: .unread, kind: .mentions)
+        try require(
+            bob.reviewRows(mentions).map(\.id) == [row.id] && alice.reviewRows(mentions).isEmpty,
+            "An incoming mention wasn’t directed to the named coauthor")
+        bob.showReviewList(mentions)
+        try await Task.sleep(nanoseconds: 240_000_000)
+        shot(guest, "Mention")
+        bob.showSuggestion(try pending(bob))
+        try require(
+            bob.revealReplyID == bob.currentSuggestion?.replies.first?.id
+                && !bob.unreadReviewIDs.contains(row.id), "Mention did not open on its reply")
+        try bob.reviewSuggestion(try pending(bob), .reply, comment: "Yes, that matches the last section.")
+        output("PASS  Project member picker, exact @names, personal review filter and jump to a mentioned reply")
+        try await wait("reviewer reply") {
+            alice.suggestions.first(where: \.pending)?.replies.last?.author == "@hilbert"
+        }
+        try await Task.sleep(nanoseconds: 320_000_000)
+        guest.restore(.zero)
+        shot(guest, "Review")
+        try await compactReview(bob, "DarkReview")
+        if let window = bob.window {
+            let frame = window.frame
+            let sidebar = bob.sidebar
+            bob.sidebar = true
+            let minimum = NSSize(width: 930, height: 575)
+            let beforeSelection = guest.selectedRange()
+            output(
+                "INFO  Editor minimum \(window.minSize), content minimum \(window.contentMinSize), before resize \(frame.size)"
+            )
+            window.setFrame(NSRect(origin: frame.origin, size: minimum), display: true)
+            try await Task.sleep(nanoseconds: 350_000_000)
+            bob.preview?.goToFirstPage(nil)
+            try await Task.sleep(nanoseconds: 220_000_000)
+            guard let marker = guest.reviewDrawing.deletionRect(row.id), let visible = bob.displayedRange(row),
+                let start = guest.position(visible.location), let end = guest.position(NSMaxRange(visible))
+            else {
+                throw CosetError("Lost a marked passage after resizing")
+            }
+            output("INFO  Compact review visible \(guest.visibleRect) start \(start) end \(end) strike \(marker)")
+            try verifyReviewPage(bob, expects: newTitle)
+            capture(window, "CompactWorkspace")
+            shot(guest, "CompactSource")
+            try require(
+                window.frame.size == minimum && guest.visibleRect.height > 55 && guest.bounds.width > 0
+                    && guest.bounds.width < 430 && !guest.reviewDrawing.deletedRects.isEmpty
+                    && FileManager.default.fileExists(
+                        atPath: dir.appendingPathComponent("CompactWorkspace.png").path),
+                "Source review disappeared in a narrow split")
+            try require(
+                guest.visibleRect.contains(marker) && guest.visibleRect.contains(start)
+                    && guest.visibleRect.contains(end) && guest.selectedRange() == beforeSelection,
+                "Narrowing the editor hid the current change or moved the caret")
+            bob.sidebar = sidebar
+            window.setFrame(frame, display: true)
+            try await Task.sleep(nanoseconds: 280_000_000)
+        }
+        let unread = ReviewFilter(scope: .unread)
+        try require(
+            alice.reviewRows(unread).map(\.id) == [row.id] && bob.unreadReviewIDs.isEmpty,
+            "An author missed a reply or received their own reply as unread")
+        alice.showReviewList(unread)
+        try await Task.sleep(nanoseconds: 240_000_000)
+        shot(writer, "Inbox")
+        alice.markDiscussionsRead()
+        try require(alice.reviewRows(unread).isEmpty, "Mark all read left a discussion unread")
+        let older = "The proof already uses this terminology."
+        try bob.change([
+            "op": "replySuggestion", "id": name, "thread": row.id, "version": row.version,
+            "round": row.round, "comment": older, "time": 1,
+        ])
+        try bob.reloadSuggestions()
+        try await wait("late reply visible in Unread") { alice.unreadReviewIDs.contains(row.id) }
+        let conversation = try pending(alice)
+        let unreadNotes = alice.reviewInbox.newReplies(conversation)
+        try require(
+            conversation.replies.first?.text == older && unreadNotes.map(\.text) == [older]
+                && !unreadNotes[0].id.isEmpty, "An out-of-order reply was hidden by a newer timestamp")
+        alice.showSuggestion(conversation)
+        try require(
+            alice.revealReplyID == unreadNotes[0].id && alice.unreadReviewIDs.isEmpty,
+            "The review did not open on the unread reply")
+        try await Task.sleep(nanoseconds: 250_000_000)
+        alice.closeReview()
+        output("PASS  New wording and replies, read state persists on this Mac independently by account and branch")
+        guard let plan = ReviewExport(bob) else { throw CosetError("No version choices") }
+        let prefix = "% a later change\n"
+        guest.replace(NSRange(location: 0, length: 0), with: prefix)
+        try await wait("review anchors") {
+            row.anchor.range(in: alice)?.location == r.location + prefix.utf16.count
+                && writer.string == prefix + proposed
+                && onDisk(prefix + original)
+        }
+        try await checkReviewExport(plan, original: original, proposed: proposed)
+        let acceptedVersion = bob.pageVersion
+        try bob.reviewSuggestion(try pending(bob), .accept)
+        try require(bob.pageVersion == acceptedVersion, "Accept rebuilt an identical preview")
+        try await wait("accepted changes on disk") {
+            alice.openSuggestionsCount == 0 && writer.string == guest.string && writer.string == prefix + proposed
+                && onDisk(prefix + proposed) && writer.reviewDrawing.deletedRects.isEmpty
+        }
+        guard let approval = alice.suggestions.first(where: { $0.id == row.id }) else {
+            throw CosetError("Accepted review disappeared")
+        }
+        try require(
+            approval.decision == "Accepted by @hilbert" && (approval.reviewers.last?.time ?? 0) > 0
+                && alice.unreadReviewIDs.contains(row.id) && !bob.unreadReviewIDs.contains(row.id),
+            "Missing approval notification or wrong reviewer")
+        alice.openSuggestions()
+        try require(alice.reviewFilter.scope == .unread, "A new decision led to an empty review list")
+        try await Task.sleep(nanoseconds: 230_000_000)
+        shot(writer, "Decision")
+        alice.showSuggestion(approval)
+        let aliceScope = (alice.remote?.id ?? alice.sync.str("room")) + "/" + alice.liveID
+        try require(
+            ReviewInbox().refresh([approval], scope: aliceScope, viewer: "noether").isEmpty,
+            "The same approval was unread again after reopening")
+        alice.closeReview()
+        alice.showLineAuthors = true
+        try await wait("accepted words credited to the proposer") {
+            writer.authorRuler?.contributions(at: writer.row(containing: r.location + prefix.utf16.count))
+                .contains(where: { $0.author.username == "noether" && $0.operation == "accept" }) == true
+        }
+        alice.showLineAuthors = false
+        toggle(bob, true)
+        guest.history.undo()
+        try await wait("undo accepted edit while suggesting") {
+            guest.string == prefix + original && writer.string == guest.string && onDisk(prefix + original)
+                && bob.openSuggestionsCount == 0
+        }
+        toggle(bob, false)
+        guest.history.undo()
+        try await wait("undo original edit") { writer.string == original && guest.string == original }
+        output(
+            "PASS  Live inline suggestions, one thread per replacement, threaded replies, Original, Proposed, two PDFs, presence and approved undo"
+        )
+
+        writer.setSelectedRange(r)
+        alice.composeComment()
+        guard case .comment(let comment) = alice.suggestionPanel else {
+            throw CosetError("Missing comment composer")
+        }
+        comment.text = ReviewMention.address("hilbert", in: "Keep the original title?")
+        try await wait("new comment input receives focus", timeout: 3) {
+            guard let input = owner.firstResponder as? NSTextView, input !== writer else { return false }
+            return input.string == comment.text && input.isEditable
+        }
+        owner.sendEvent(escape)
+        try await wait("Escape saves a new comment and returns to source", timeout: 3) {
+            alice.suggestionPanel == nil && owner.firstResponder === writer && writer.selectedRange() == r
+        }
+        guard let textDraft = alice.reviewNotebook.items(alice.liveID).first else {
+            throw CosetError("Missing draft")
+        }
+        try require(alice.reviewNotebook.persistent, "Signed-in writer's private notebook was temporary")
+        let savedBook = ReviewNotebook(
+            account: ProjectLibrary.shared.account, scope: (alice.remote?.id ?? "") + "/" + alice.key)
+        try require(
+            savedBook.find(textDraft.id, alice.liveID) == textDraft,
+            "Closing the panel did not save a comment draft")
+        alice.showReviewList(ReviewFilter(scope: .drafts))
+        try await Task.sleep(nanoseconds: 220_000_000)
+        shot(writer, "Drafts")
+        alice.openDraft(textDraft)
+        guard case .comment(let resumed) = alice.suggestionPanel, resumed.text == comment.text else {
+            throw CosetError("Could not resume a comment draft")
+        }
+        try alice.submitComment(resumed)
+        try require(alice.reviewNotebook.items(alice.liveID).isEmpty, "Posted draft still present")
+        alice.suggestionPanel = nil
+        try await wait("passage comment") {
+            bob.openSuggestionsCount == 1 && bob.suggestions.contains { $0.pending && $0.isComment }
+        }
+        let currentComment = try pending(alice)
+        try require(
+            bob.reviewRows(mentions).contains { $0.id == currentComment.id }, "Missed a mention on a comment")
+        alice.showSuggestion(currentComment)
+        alice.setReply("I’d keep it for now.", for: currentComment, branch: alice.liveID)
+        try bob.reviewSuggestion(try pending(bob), .close)
+        try await wait("resolved") { alice.openSuggestionsCount == 0 }
+        guard let closed = alice.currentSuggestion, closed.state == "closed",
+            let saved = alice.reviewNotebook.find(closed.id, alice.liveID)
+        else { throw CosetError("Closed draft disappeared") }
+        try require(
+            closed.replies.isEmpty && saved.text == "I’d keep it for now."
+                && closed.decision == "Resolved by @hilbert" && alice.unreadReviewIDs.contains(closed.id),
+            "A remote resolve posted or lost a draft")
+        try alice.reviewSuggestion(closed, .reopen)
+        try await wait("reopened comment") { bob.openSuggestionsCount == 1 }
+        let reopened = try pending(bob)
+        try require(
+            reopened.decision == "Reopened by @noether" && bob.unreadReviewIDs.contains(closed.id),
+            "Missing or misattributed reopen")
+        bob.readReview(reopened)
+        try alice.reviewSuggestion(try pending(alice), .reply, comment: saved.text)
+        try await wait("resumed and posted") {
+            bob.suggestions.contains { $0.id == closed.id && $0.replies.count == 1 }
+        }
+        try bob.reviewSuggestion(try pending(bob), .close)
+        try await wait("resolved again") { alice.openSuggestionsCount == 0 }
+        try require(alice.unreadReviewIDs.contains(closed.id), "A second resolution had no notification")
+        output(
+            "PASS  Approval, resolution and reopening identify the reviewer without changing the credited author")
+        alice.closeReview()
+        try require(
+            alice.reviewNotebook.items(alice.liveID).isEmpty && onDisk(original), "Reopening rewrote the source")
+        output("PASS  Unsent comments, remote resolution, reopening, explicit reply and preserved discussion")
+        writer.setSelectedRange(r)
+        alice.composeComment()
+        guard case .comment(let privateNote) = alice.suggestionPanel else { throw CosetError("Missing new draft") }
+        privateNote.text = "Which wording is clearer?"
+        let rewritten = "Cosets of a subgroup"
+        guest.replace(r, with: rewritten)
+        try await wait("rewritten draft passage") {
+            writer.string.contains(rewritten) && privateNote.anchor.range(in: alice) == nil
+        }
+        writer.setSelectedRange(NSRange(location: r.location, length: rewritten.utf16.count))
+        try alice.moveDraft(privateNote)
+        guard case .comment(let retargeted) = alice.suggestionPanel else {
+            throw CosetError("No replacement comment draft")
+        }
+        try require(
+            retargeted.id == privateNote.id && retargeted.text == privateNote.text
+                && !bob.suggestions.contains(where: { $0.pending }), "Moving a private draft posted it")
+        try alice.submitComment(retargeted)
+        try await wait("new comment reaches second Mac") { bob.openSuggestionsCount == 1 }
+        let placed = try pending(bob)
+        try bob.reviewSuggestion(placed, .reply, comment: "I prefer the earlier heading.")
+        guest.history.undo()
+        try await wait("passage restored with the comment detached") {
+            writer.string == original && placed.anchor.range(in: alice) == nil
+                && alice.currentSuggestion?.replies.count == 1
+        }
+        guard let detached = alice.currentSuggestion else { throw CosetError("Lost comment on rewrite") }
+        alice.showSuggestion(detached)
+        writer.setSelectedRange(r)
+        let location = try alice.selectedCommentTarget(file: name)
+        try await Task.sleep(nanoseconds: 240_000_000)
+        shot(writer, "Detached")
+        try alice.reattach(detached, to: location)
+        try await wait("comment reattached with original quotation") {
+            bob.suggestions.contains(where: {
+                $0.id == placed.id && $0.anchor.range(in: bob) == r && $0.replies.count == 1
+                    && $0.originalQuote == rewritten && $0.movedBy?.username == "noether"
+            })
+        }
+        try require(
+            onDisk(original) && writer.string == original && guest.string == original,
+            "Moving a discussion wrote to TeX")
+        try await Task.sleep(nanoseconds: 250_000_000)
+        try await wait("source notice clear") { alice.notice.isEmpty }
+        shot(writer, "Reattached")
+        try alice.reviewSuggestion(try pending(alice), .close)
+        alice.closeReview()
+        try await wait("resolution after reattaching") { bob.openSuggestionsCount == 0 }
+        output(
+            "PASS  Private draft reattachment, shared comment reattachment, replies and approved source preserved")
+        writer.replace(r, with: "A stale title")
+        try await wait("pending text change") { bob.openSuggestionsCount == 1 }
+        let toReject = try pending(alice)
+        bob.setReviewView(.original)
+        guest.replace(r, with: "An independent revision")
+        try await wait("stale suggestion") { toReject.anchor.range(in: alice) == nil }
+        refused = false
+        do { try alice.reviewSuggestion(toReject, .accept) } catch { refused = true }
+        try require(refused && writer.string.contains("An independent revision"), "Stale suggestion was accepted")
+        try alice.reviewSuggestion(toReject, .close)
+        try await wait("rejected") { bob.openSuggestionsCount == 0 && guest.string == writer.string }
+        guest.history.undo()
+        bob.setReviewView(.suggestions)
+        try await wait("only metadata remains") { writer.string == original && guest.string == original }
+        output("PASS  Standalone comments, resolution, stale review guard and rejection")
+        try await checkTrackedWriting(alice, bob, writer, guest, original: original, title: title, shot: shot)
+        bob.sharing(["op": "pause"])
+        try await wait("offline before competing proposals") { bob.paused }
+        toggle(bob, true)
+        writer.replace(r, with: "Translation and cosets")
+        guest.replace(r, with: "Cosets of finite groups")
+        try require(writer.string != guest.string && onDisk(original), "Offline drafting touched the paper")
+        bob.sharing(["op": "resume"])
+        try await wait("overlapping alternatives held for discussion") {
+            alice.synced && bob.synced && alice.excludedSuggestions == 2 && bob.excludedSuggestions == 2
+                && writer.string == original && guest.string == original
+        }
+        let exactLines = [0] + original.utf16.enumerated().compactMap { $0.element == 10 ? $0.offset + 1 : nil }
+        try require(writer.starts == exactLines, "Line offsets changed during merge")
+        writer.replace(r, with: "Accidental rewrite")
+        try require(writer.starts == exactLines, "Line offsets shifted when an edit was blocked")
+        // Simulate a text input method that has already changed storage
+        // before reporting the final change to the delegate.
+        writer.textStorage?.replaceCharacters(in: r, with: "A transient\nnative change")
+        writer.didChangeText()
+        try require(writer.starts == exactLines, "Line offsets shifted during a native input rollback")
+        try require(
+            writer.string == original && alice.openSuggestionsCount == 2,
+            "A third edit overwrote overlapping alternatives")
+        alice.notice = ""
+        alice.openSuggestions()
+        try await Task.sleep(nanoseconds: 220_000_000)
+        shot(writer, "Alternatives")
+        guard let alternative = alice.suggestions.first(where: { $0.pending && $0.note.username == "hilbert" })
+        else { throw CosetError("Missing second alternative") }
+        alice.showReviewList(ReviewFilter(kind: .held))
+        alice.showSuggestion(alternative)
+        guard let comparison = alice.comparing(alternative) else { throw CosetError("No direct comparison") }
+        try require(
+            comparison.original == title && comparison.options.count == 2
+                && alice.reviewRows(ReviewFilter(kind: .held)).count == 2,
+            "Wrong comparison or held filter")
+        try await Task.sleep(nanoseconds: 240_000_000)
+        shot(writer, "Compare")
+        try await compactReview(alice, "DarkCompare")
+        try alice.reviewSuggestion(alternative, .close)
+        try require(
+            alice.currentSuggestion?.replacement == "Translation and cosets" && alice.reviewFilter.kind == .edits,
+            "Review lost the remaining alternative after it left Held")
+        try await wait("show remaining proposal") {
+            bob.excludedSuggestions == 0 && guest.string.contains("Translation and cosets")
+                && guest.string == writer.string
+        }
+        try bob.reviewSuggestion(try pending(bob), .close)
+        alice.suggestionPanel = nil
+        toggle(bob, false)
+        try await wait("both alternatives rejected") {
+            alice.openSuggestionsCount == 0 && writer.string == original && guest.string == original
+                && onDisk(original)
+        }
+        output("PASS  Overlapping proposals stay separate offline and restore the right draft when reviewed")
+
+        writer.replace(r, with: newTitle)
+        try await wait("a second review arrives at both replicas") {
+            bob.openSuggestionsCount == 1 && bob.synced && alice.synced
+        }
+        let edit = try pending(bob)
+        bob.sharing(["op": "pause"])
+        try await wait("a reviewer offline") { bob.paused }
+        guest.replace(NSRange(location: 0, length: 0), with: prefix)
+        try bob.reviewSuggestion(edit, .accept)
+        try alice.reviewSuggestion(edit, .accept)
+        bob.sharing(["op": "resume"])
+        let once = prefix + proposed
+        try await wait("simultaneous acceptance converges once", timeout: 16) {
+            alice.synced && bob.synced && writer.string == once && guest.string == once
+                && alice.openSuggestionsCount == 0 && bob.openSuggestionsCount == 0 && onDisk(once)
+        }
+        try await wait("both offline reviewers credited") {
+            [alice, bob]
+                .allSatisfy { p in
+                    p.suggestions.first(where: { $0.id == edit.id })?.decision == "Accepted by @hilbert, @noether"
+                }
+        }
+        toggle(alice, false)
+        writer.replace(NSRange(location: 0, length: once.utf16.count), with: original)
+        try await wait("ready to leave review") { writer.string == original && guest.string == original }
+        alice.suggestionPanel = nil
+        bob.suggestionPanel = nil
+        output(
+            "PASS  Both writers accepted the same inline suggestion offline with one replacement after reconnect")
+    }
+
+    @MainActor static func checkTrackedWriting(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView,
+        original: String, title: String, shot: (SourceView, String) -> Void
+    ) async throws {
+        let home = alice.activeID
+        let r = (original as NSString).range(of: "partitions")
+        let path = alice.root.appendingPathComponent("main.tex")
+        let settings = VimSettings.shared
+        settings.activate(true)
+        defer { settings.activate(false) }
+        guard writer.window?.makeFirstResponder(writer) == true else { throw CosetError("Vim focus") }
+        func press(_ input: String) {
+            for key in VimConfig.tokens(input, leader: " ")! {
+                let ctrl = key.hasPrefix("<C-")
+                let text = ctrl ? String(key.dropFirst(3).first!) : key
+                let event = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: ctrl ? .control : [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: writer.window?.windowNumber ?? 0,
+                    context: nil,
+                    characters: text, charactersIgnoringModifiers: text, isARepeat: false,
+                    keyCode: key == "<Esc>" ? 53 : 0)!
+                writer.keyDown(with: event)
+            }
+        }
+        writer.setSelectedRange(NSRange(location: r.location, length: 0))
+        press("ciwsubgroups<Esc>")
+        let v = original.replacingOccurrences(of: title, with: "Cosets and subgroups")
+        try require(
+            writer.string == v && alice.openSuggestionsCount == 1 && alice.sources[home] == original,
+            "Vim change was published or split into multiple suggestions")
+        try await wait("Vim tracked word") { guest.string == v && alice.synced && bob.synced }
+        press("u")
+        try await wait("Vim tracked undo") {
+            writer.string == original && guest.string == original && alice.openSuggestionsCount == 0
+        }
+        press("<C-r>")
+        try await wait("Vim tracked redo") {
+            writer.string == v && guest.string == v && alice.openSuggestionsCount == 1
+        }
+        press("u")
+        try require(writer.string == original, "Undo tracked redo")
+        writer.setSelectedRange(NSRange(location: r.location, length: 0))
+        press("qaIzz<Esc>q2@a")
+        try require(
+            writer.string.contains("zzzzzz") && alice.openSuggestionsCount == 1,
+            "Macro didn't amend the same suggestion")
+        press("u")
+        try require(
+            !writer.string.contains("zzzz") && writer.string.contains("zz"),
+            "Counted macro undo failed in Suggesting")
+        press("u")
+        try await wait("macro undo") {
+            writer.string == original && guest.string == original && alice.openSuggestionsCount == 0
+                && bob.openSuggestionsCount == 0
+        }
+        writer.setSelectedRange(NSRange(location: r.location, length: 0))
+        press("ysiw)")
+        try require(
+            writer.string.contains("(partitions)") && alice.openSuggestionsCount == 2,
+            "Tracked surround did not keep disjoint delimiters")
+        press("u")
+        try await wait("surround undo") {
+            writer.string == original && guest.string == original && alice.openSuggestionsCount == 0
+                && bob.openSuggestionsCount == 0
+        }
+        settings.activate(false)
+        output("PASS  Vim ciw, u, redo, macro recording, counted playback, surround and grouped undo in Suggesting")
+
+        let paragraph = (original as NSString).range(of: "Let $m$ be a positive integer.")
+        let next = "Fix a positive integer $m$."
+        let second = (original as NSString).range(of: "Cosets of a subgroup")
+        bob.setSuggesting(true)
+        writer.replace(paragraph, with: next)
+        guest.replace(second, with: "Left and right cosets")
+        let combined = (original as NSString).replacingCharacters(in: paragraph, with: next)
+            .replacingOccurrences(of: "Cosets of a subgroup", with: "Left and right cosets")
+        try await wait("two writers suggesting") {
+            writer.string == combined && guest.string == combined && alice.openSuggestionsCount == 2
+                && bob.openSuggestionsCount == 2
+        }
+        guard let mine = alice.suggestions.first(where: { $0.pending && $0.note.username == "noether" }),
+            let theirs = alice.suggestions.first(where: { $0.pending && $0.note.username == "hilbert" }),
+            let theirRange = alice.displayedRange(theirs)
+        else { throw CosetError("Missing simultaneous authors") }
+        writer.replace(theirRange, with: "Unwanted")
+        try require(
+            writer.string == combined && alice.sources[home] == original, "Edited another writer’s suggestion")
+        alice.notice = ""
+        writer.restore(.zero)
+        guest.setSelectedRange(NSRange(location: 0, length: 0))
+        try await Task.sleep(nanoseconds: 270_000_000)
+        shot(writer, "Coauthors")
+        alice.openSuggestions()
+        let order = alice.reviewRows(ReviewFilter())
+        try require(
+            order.map(\.id) == [mine.id, theirs.id]
+                && alice.reviewRows(ReviewFilter(author: "hilbert")).map(\.id) == [theirs.id],
+            "Reading order or writer filter")
+        try await Task.sleep(nanoseconds: 240_000_000)
+        shot(writer, "ReviewList")
+        alice.showSuggestion(mine)
+        alice.stepReview(1)
+        try require(alice.currentSuggestion?.id == theirs.id, "Next discussion")
+        try alice.reviewSuggestion(theirs, .close)
+        try require(alice.currentSuggestion?.id == mine.id, "Reviewer did not advance")
+        alice.closeReview()
+        try await wait("selective rejection") {
+            alice.openSuggestionsCount == 1 && bob.openSuggestionsCount == 1
+                && !writer.string.contains("Left and right cosets")
+        }
+        try require(
+            bob.suggestions.first(where: { $0.id == theirs.id })?.decision == "Rejected by @noether"
+                && bob.unreadReviewIDs.contains(theirs.id), "The writer missed a rejection")
+        bob.setSuggesting(false)
+        let prior = writer.string
+        alice.setReviewView(.original)
+        try require(
+            !writer.isEditable && writer.string == original, "Original should be read-only while suggesting")
+        alice.setReviewView(.proposed)
+        try require(writer.isEditable && writer.string == prior, "Proposed must allow in-place editing")
+        let insert = (prior as NSString).range(of: next)
+        writer.replace(NSRange(location: insert.location + 3, length: 0), with: " here")
+        try await wait("revision in clean view") {
+            guest.string == writer.string && writer.string.contains("Fix here") && alice.openSuggestionsCount == 1
+        }
+        writer.history.undo()
+        alice.setReviewView(.suggestions)
+        try await wait("restored original proposal") { writer.string == prior && guest.string == prior }
+        guard let other = alice.byPath("sections/counting.tex") else { throw CosetError("Missing second file") }
+        alice.select(other.id)
+        let otherSource = writer.string
+        let section = (otherSource as NSString).range(of: "The index of a subgroup")
+        writer.replace(section, with: "Counting cosets")
+        try await wait("included file tracked in preview", timeout: 15) {
+            bob.openSuggestionsCount == 2
+                && bob.preview?.document?.page(at: 1)?.string?.contains("Counting cosets") == true
+        }
+        let included = try String(contentsOf: alice.root.appendingPathComponent(other.path), encoding: .utf8)
+        try require(
+            alice.suggesting && included == otherSource && alice.sources[home] == original,
+            "Including a file wrote an unapproved proposal")
+        let openedRows = bob.reviewRows(ReviewFilter())
+        try require(
+            openedRows.count == 2 && openedRows[0].id == mine.id && openedRows[1].anchor.file == other.id,
+            "Main file did not lead cross-file review")
+        bob.showSuggestion(openedRows[0])
+        bob.stepReview(1)
+        try require(
+            bob.activeID == other.id && bob.reviewLocation(openedRows[1]).contains("counting.tex"),
+            "Next file in review")
+        bob.stepReview(-1)
+        try require(
+            bob.currentSuggestion?.id == mine.id && bob.activeID == bob.masterID, "Return to first discussion")
+        bob.closeReview()
+        output("PASS  Review filters, reading order, automatic advance and navigation between source files")
+        writer.history.undo()
+        alice.select(home)
+        try await wait("only first suggestion remains") {
+            writer.string == prior && bob.openSuggestionsCount == 1 && alice.openSuggestionsCount == 1
+        }
+        guard let updated = bob.suggestions.first(where: { $0.id == mine.id }) else {
+            throw CosetError("The thread disappeared")
+        }
+        try bob.reviewSuggestion(updated, .close)
+        try await wait("independent dismissal") { writer.string == original && guest.string == original }
+        output(
+            "PASS  Simultaneous authors, selective rejection, clean-view edits and proposed multi-file TeX compilation"
+        )
+
+        let alternative = "Fix $m$ as a positive integer."
+        writer.replace(paragraph, with: alternative)
+        try await wait("two small word changes in one suggestion") {
+            guest.string == writer.string && bob.openSuggestionsCount == 1
+        }
+        guard let wording = bob.suggestions.first(where: { $0.pending && $0.replacement == alternative }) else {
+            throw CosetError("Did not preserve a phrase with a formula")
+        }
+        bob.showSuggestion(wording)
+        try await Task.sleep(nanoseconds: 240_000_000)
+        try await wait("previous review notice cleared") { bob.notice.isEmpty }
+        shot(guest, "Wording")
+        bob.closeReview()
+        writer.history.undo()
+        try await wait("rollback the wording comparison") {
+            guest.string == original && writer.string == original && bob.openSuggestionsCount == 0
+        }
+
+        let blockStart = (original as NSString).range(of: "Let $m$ be")
+        let blockEnd = (original as NSString).range(of: "\\section{Cosets of a subgroup}")
+        let block = NSRange(location: blockStart.location, length: blockEnd.location - blockStart.location)
+        writer.replace(block, with: "We begin with a subgroup. 🌿\n\n")
+        try await wait("multi-line layout") { guest.string == writer.string && bob.openSuggestionsCount == 1 }
+        writer.restore(.zero)
+        try await Task.sleep(nanoseconds: 220_000_000)
+        shot(writer, "Paragraph")
+        try require(writer.reviewDrawing.deletedRects.contains { $0.height > 60 }, "Long deletion was not laid out")
+        alice.showLineAuthors = true
+        try await wait("line authors for a proposed multi-line change") { writer.authorRuler?.ready == true }
+        alice.showLineAuthors = false
+        writer.history.undo()
+        try await wait("paragraph undo") { writer.string == original && guest.string == original }
+        writer.replace(NSRange(location: 0, length: 0), with: "% pending\n")
+        let modified = writer.string
+        alice.setSuggesting(false)
+        writer.history.undo()
+        try require(
+            writer.string == original && alice.openSuggestionsCount == 0,
+            "Switching modes redirected a tracked undo to the approved paper")
+        writer.history.redo()
+        try require(
+            writer.string == modified && alice.openSuggestionsCount == 1, "Switching modes lost tracked redo")
+        writer.history.undo()
+        alice.setSuggesting(true)
+        try await wait("no temporary text escaped") {
+            (try? String(contentsOf: path, encoding: .utf8)) == original && writer.string == original
+                && guest.string == original
+                && alice.openSuggestionsCount == 0 && bob.openSuggestionsCount == 0 && alice.synced && bob.synced
+        }
+        output(
+            "PASS  Multiline strikeout, projected line authors, switching modes, protected files and review undo")
+    }
+
     @MainActor static func checkLiveBranches(
         _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView
     ) async throws {
@@ -1478,6 +2339,12 @@ extension QA {
         let draftID = alice.liveID
         try require(!draftID.isEmpty && bob.liveID.isEmpty && !writer.history.canUndo, "Undo escaped main")
         try require(writer.string == original && guest.string == original, "Missing fork text")
+        writer.setSelectedRange((writer.string as NSString).range(of: title))
+        alice.composeComment()
+        guard case .comment(let suggestion) = alice.suggestionPanel else { throw CosetError("No branch composer") }
+        suggestion.text = "Only on the proof branch"
+        try alice.submitComment(suggestion)
+        alice.suggestionPanel = nil
         writer.replace((writer.string as NSString).range(of: title), with: label)
         guest.replace(NSRange(location: 0, length: 0), with: "% on main\n")
         let main = "% on main\n" + original
@@ -1489,6 +2356,7 @@ extension QA {
                 && bob.preview?.document?.page(at: 0)?.string?.contains(title) == true
         }
         capture(window, "BranchEditor")
+        try require(alice.openSuggestionsCount == 1 && bob.openSuggestionsCount == 0, "Review crossed branches")
         try await commit("An alternative proof")
         writer.replace(NSRange(location: 0, length: 0), with: "% ahead of Git\n")
         alice.showLiveBranches()
@@ -1507,6 +2375,8 @@ extension QA {
         try await wait("coauthor on a live branch without local Git") {
             bob.liveID == draftID && bob.synced && guest.string == current && guest.isEditable
         }
+        try require(
+            alice.openSuggestionsCount == 0 && bob.openSuggestionsCount == 1, "Review did not follow branch")
         guest.replace(NSRange(location: 0, length: 0), with: "% reviewed\n")
         let revised = "% reviewed\n" + current
         try await wait("later proof saved by second writer") {
@@ -1976,5 +2846,233 @@ extension QA {
         output(
             "PASS  Remote selection, native paste, tab changes, saves, reconnect and history generated no extra edits"
         )
+    }
+}
+
+extension QA {
+    @MainActor static func checkReplyFocus(
+        _ project: Project, _ editor: SourceView, _ row: Suggestion, initial: String,
+        window: NSWindow, escape: NSEvent
+    ) async throws {
+        let amount = ProcessInfo.processInfo.environment["COSET_TEST_REVIEW_FOCUS"] == "1" ? 60 : 4
+        var draft = initial
+        let text = editor.string
+        let selection = editor.selectedRange()
+        for i in 1...amount {
+            guard let field = window.firstResponder as? NSTextView, field !== editor else {
+                throw CosetError("Expected the reply field on cycle \(i)")
+            }
+            field.insertText("!", replacementRange: NSRange(location: draft.utf16.count, length: 0))
+            draft += "!"
+            try await wait("reply text saved \(i)", timeout: 2) {
+                project.reviewNotebook.find(row.id, project.liveID)?.text == draft
+            }
+            if i % 4 != 0 { try await Task.sleep(nanoseconds: UInt64(i % 4) * 9_000_000) }
+            window.sendEvent(escape)
+            try await Task.sleep(nanoseconds: 40_000_000)
+            try require(
+                project.suggestionPanel == nil && window.firstResponder === editor
+                    && project.reviewNotebook.find(row.id, project.liveID)?.text == draft
+                    && editor.string == text && editor.selectedRange() == selection,
+                "Escape cycle \(i), panel \(project.suggestionPanel != nil), key \(window.isKeyWindow), field \(window.firstResponder === field), source \(window.firstResponder === editor)"
+            )
+            project.composeComment()
+            try await wait("reply restored \(i)", timeout: 2) {
+                guard let target = window.firstResponder as? NSTextView, target !== editor else { return false }
+                return target.string == draft
+            }
+        }
+        output("PASS  \(amount) repeated reply, Escape, source focus and draft reopen cycles")
+    }
+
+    @MainActor static func checkReviewNotebook(_ draft: ReviewDraft) throws {
+        let suite = "studio.coset.check.review." + UUID().uuidString
+        guard let prefs = UserDefaults(suiteName: suite) else {
+            throw CosetError("Missing review test preferences")
+        }
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var a = Account()
+        a.username = "noether"
+        var b = Account()
+        b.username = "noether"
+        let one = ReviewNotebook(account: a, scope: "example", defaults: prefs)
+        var secret = draft
+        secret.text = "Private reply " + UUID().uuidString
+        one.put(secret)
+        one.flush()
+        let store = prefs.persistentDomain(forName: suite) ?? [:]
+        let records = store.values.compactMap { $0 as? Data }
+        try require(
+            one.persistent && records.count == 1 && records[0].range(of: Data(secret.text.utf8)) == nil,
+            "Unsent draft stored in the clear")
+        let same = ReviewNotebook(account: a, scope: "example", defaults: prefs)
+        let other = ReviewNotebook(account: a, scope: "other", defaults: prefs)
+        let wrong = ReviewNotebook(account: b, scope: "example", defaults: prefs)
+        try require(
+            same.find(secret.id, secret.branch) == secret && same.find(secret.id, secret.branch + ".fork") == nil
+                && other.notes.isEmpty && wrong.notes.isEmpty && !wrong.persistent, "Private draft scope mismatch")
+        same.forget(secret.id, secret.branch)
+        let clear = ReviewNotebook(account: a, scope: "example", defaults: prefs)
+        try require(clear.notes.isEmpty && clear.persistent, "Draft survived publication")
+        output(
+            "PASS  Private drafts restored by the same account only, isolated by project and live branch, deleted after posting"
+        )
+    }
+    @MainActor static func checkReviewExport(_ plan: ReviewExport, original: String, proposed: String) async throws
+    {
+        try require(
+            plan.initial == .proposed && plan.included == 1 && plan.held == 0
+                && plan.input(.original).source["main.tex"] == Data(original.utf8)
+                && plan.input(.proposed).source["main.tex"] == Data(proposed.utf8),
+            "Save panel snapshot changed during a live edit")
+        let result =
+            await Task.detached {
+                [PDFEdition.original, .proposed]
+                    .map { edition -> Data? in
+                        let t = Typesetter(assetDigest: { $0.cosetHash })
+                        return t.build(plan.input(edition)).pdf
+                    }
+            }
+            .value
+        guard let a = result[0].flatMap(PDFDocument.init(data:))?.page(at: 0)?.string,
+            let b = result[1].flatMap(PDFDocument.init(data:))?.page(at: 0)?.string
+        else { throw CosetError("Review export failed") }
+        try require(
+            a.contains("Cosets and partitions") && !a.contains("Cosets, partitions and index")
+                && b.contains("Cosets, partitions and index"), "Original or Proposed exported the wrong PDF")
+        let choice = PDFExportChoice(plan)
+        let host = NSHostingView(rootView: PDFExportOptions(choice: choice).background(Paint.bar))
+        host.frame = NSRect(x: 0, y: 0, width: 384, height: 94)
+        let sample = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        sample.contentView = host
+        sample.setFrameOrigin(NSPoint(x: 80, y: 60))
+        sample.orderFront(nil)
+        try await Task.sleep(nanoseconds: 180_000_000)
+        host.layoutSubtreeIfNeeded()
+        capture(host, in: host.bounds, "ExportChoice")
+        sample.orderOut(nil)
+        output("PASS  Frozen Original and Proposed export snapshots, both typeset and verified after later changes")
+    }
+}
+
+extension QA {
+    /// A view-caching capture omits PDFKit's asynchronously composited tiles.
+    /// Draw the active PDF page through the same page class and verify its ink.
+    @MainActor static func verifyReviewPage(_ project: Project, expects: String) throws {
+        guard let doc = project.preview?.document, let page = doc.page(at: 0),
+            page.string?.contains(expects) == true,
+            let context = CGContext(
+                data: nil, width: 640, height: 900, bitsPerComponent: 8, bytesPerRow: 640,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else {
+            throw CosetError("Missing proposed PDF in narrow review")
+        }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 640, height: 900))
+        page.draw(with: .mediaBox, to: context)
+        guard let data = context.data, let rendered = context.makeImage() else {
+            throw CosetError("No review page image")
+        }
+        let bytes = UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: 640 * 900)
+        try require(bytes.filter { $0 < 200 }.count > 500, "Review page rendered without ink")
+        let image = NSBitmapImageRep(cgImage: rendered)
+        try image.representation(using: .png, properties: [:])?
+            .write(to: dir.appendingPathComponent("ProposedPage.png"))
+        output("PASS  Compact PDF page contains the proposed title and rendered text")
+    }
+
+    @MainActor static func compactReview(_ p: Project, _ name: String) async throws {
+        guard let panel = p.suggestionPanel else { throw CosetError("Missing discussion") }
+        let height: CGFloat = p.currentSuggestion.map { p.isContested($0) } == true ? 320 : 300
+        let host = NSHostingView(
+            rootView: VStack(spacing: 0) {
+                ReviewStrip(p: p)
+                Rule()
+                SuggestionDrawer(p: p, panel: panel).frame(height: height).background(Paint.bar)
+            }
+            .frame(width: 300, height: height + 35))
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: height + 35)
+        let sample = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        sample.appearance = NSAppearance(named: .darkAqua)
+        sample.setFrameOrigin(NSPoint(x: 100, y: 100))
+        sample.contentView = host
+        sample.orderFront(nil)
+        try await Task.sleep(nanoseconds: 180_000_000)
+        host.layoutSubtreeIfNeeded()
+        capture(host, in: host.bounds, name)
+        sample.orderOut(nil)
+    }
+    @MainActor static func checkReviewScale(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView
+    ) async throws {
+        let line = "A normal subgroup gives a quotient group and a short exact sequence.\n"
+        let text =
+            String(repeating: line, count: 1799)
+            + "A normal subgroup gives a quotient group and α short exact sequence.\n"
+        alice.live = false
+        bob.live = false
+        try alice.makeFile("scale.tex", text: text)
+        let id = alice.activeID
+        try await wait("two long source buffers", timeout: 20) {
+            bob.sources[id] == text && alice.synced && bob.synced
+        }
+        bob.select(id)
+        alice.setSuggesting(true)
+        alice.window?.makeFirstResponder(writer)
+        for total in [1, 100, 250] {
+            var commands = [JSON]()
+            let before = alice.openSuggestionsCount
+            for i in before..<total {
+                let r = NSRange(location: i * line.utf16.count * 6 + 2, length: 6)
+                guard let m = alice.replica.anchor(id, r) else { throw CosetError("Long document mark") }
+                commands.append(["a": m.a, "b": m.b, "original": "normal", "replacement": "proper"])
+            }
+            _ = try alice.writeProposals(commands, preview: nil, deleting: false)
+            writer.display(
+                id: id, text: alice.activeText, selection: NSRange(location: 8, length: 0),
+                selectEvenIfUnchanged: true)
+            writer.updateReviewDecorations()
+            try await wait("long paper arrived", timeout: 20) {
+                bob.openSuggestionsCount == total && writer.string == guest.string
+            }
+            writer.setSelectedRange(NSRange(location: 8, length: 0))
+            writer.restore(.zero)
+            var samples = [Double]()
+            for _ in 1...12 {
+                let t = Date()
+                writer.insertText("x", replacementRange: writer.selectedRange())
+                writer.displayIfNeeded()
+                samples.append(Date().timeIntervalSince(t) * 1000)
+            }
+            if total == 250 {
+                let prior = writer.reviewDrawing.deletedRects
+                writer.insertText(String(repeating: "word ", count: 28), replacementRange: writer.selectedRange())
+                let adjusted = writer.reviewDrawing.deletedRects
+                writer.updateReviewDecorations()
+                let rebuilt = writer.reviewDrawing.deletedRects
+                try require(
+                    adjusted.count == total && prior.count == total && adjusted == rebuilt
+                        && adjusted[1].minY > prior[1].minY, "Wrapped suggestions drifted from their full layout")
+                writer.deleteBackward(nil)
+                let shorter = writer.reviewDrawing.deletedRects
+                writer.updateReviewDecorations()
+                try require(
+                    shorter == writer.reviewDrawing.deletedRects, "Deletion misaligned the next review mark")
+                output("PASS  Insert, wrap and backspace preserved all 250 deletion positions to the pixel")
+            }
+            try await wait("long paper and draft revisions converge", timeout: 30) {
+                guest.string == writer.string && alice.synced && bob.synced
+            }
+            let median = samples.sorted()[samples.count / 2]
+            output(
+                "INFO  Native review \(total) changes across \(text.utf16.count) characters, input and layout median \(Int(median)) ms, max \(Int(samples.max()!)) ms"
+            )
+            try require(
+                alice.openSuggestionsCount == total && bob.openSuggestionsCount == total
+                    && alice.sources[id] == text && bob.sources[id] == text
+                    && writer.string.hasPrefix("A proper" + String(repeating: "x", count: 12)),
+                "Scale typing altered approved data")
+        }
+        output("PASS  Long-paper suggestions converged, approved source unchanged with 250 open changes")
     }
 }

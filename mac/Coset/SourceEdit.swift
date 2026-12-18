@@ -1,5 +1,25 @@
 import Foundation
 
+extension String {
+    /// Compare exact source. Swift equality folds canonically equivalent
+    /// characters. Avoid transcoding an entire TextKit UTF-16 buffer just
+    /// to compare it with another immutable string.
+    func sameSource(as other: String) -> Bool {
+        if !isContiguousUTF8 || !other.isContiguousUTF8 {
+            return (self as NSString).isEqual(to: other)
+        }
+        var a = self
+        var b = other
+        return a.withUTF8 { left in
+            b.withUTF8 { right in
+                guard left.count == right.count else { return false }
+                if left.isEmpty { return true }
+                return memcmp(left.baseAddress!, right.baseAddress!, left.count) == 0
+            }
+        }
+    }
+}
+
 /// Disjoint replacements expressed in the UTF-16 coordinates of one revision.
 struct SourceEdit: Equatable {
     let range: NSRange
@@ -29,7 +49,7 @@ struct SourceEdit: Equatable {
             else { return nil }
             previous = NSMaxRange(r)
             let value = original.substring(with: r)
-            if value.utf8.elementsEqual(item.text.utf8) { continue }
+            if value.sameSource(as: item.text) { continue }
             size += item.text.utf8.count - value.utf8.count
             changes.append(item)
         }

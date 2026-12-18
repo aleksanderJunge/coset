@@ -45,7 +45,7 @@ final class VimMarks: ObservableObject {
     @discardableResult func set(_ name: String, at offset: Int, in project: Project) -> Bool {
         guard name.utf8.count == 1, Self.named(name) || Self.special.contains(name),
             let f = project.active, f.isSource, offset >= 0, offset <= project.activeText.utf16.count,
-            let mark = project.replica.anchor(f.id, NSRange(location: offset, length: 0))
+            let mark = project.anchor(f.id, NSRange(location: offset, length: 0))
         else { return false }
         let entry = Saved(name: name, file: f.id, point: mark)
         let id = identifier(name, f.id)
@@ -66,8 +66,8 @@ final class VimMarks: ObservableObject {
     func get(_ name: String, in project: Project) -> Location? {
         let id = identifier(name, project.activeID)
         guard let entry = saved[id] ?? temporary[id], project.file(entry.file)?.isSource == true,
-            let at = project.replica.resolve(entry.file, entry.point)?.location,
-            let source = project.sources[entry.file], at <= source.utf16.count
+            let at = project.resolve(entry.file, entry.point)?.location,
+            let source = project.visibleSource(entry.file), at <= source.utf16.count
         else { return nil }
         return Location(name: name, file: entry.file, offset: at)
     }
@@ -172,7 +172,7 @@ struct VimMarksPanel: View {
         .frame(width: 425).padding(22).background(Paint.paper)
     }
     private func description(_ item: VimMarks.Location) -> String {
-        let text = (project.sources[item.file] ?? "") as NSString
+        let text = (project.visibleSource(item.file) ?? "") as NSString
         let at = min(item.offset, text.length)
         let range = text.lineRange(for: NSRange(location: at, length: 0))
         let line = text.substring(to: at).utf8.lazy.filter { $0 == 10 }.count + 1

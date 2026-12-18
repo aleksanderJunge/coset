@@ -101,10 +101,11 @@ final class Project: ObservableObject {
         return h
     }
     func savedPosition(_ id: String) -> NSRange? {
-        replica.resolve(id, savedMarks[id]) ?? savedPositions[id]
+        resolve(id, savedMarks[id]) ?? savedPositions[id]
     }
     var scrollPositions = [String: CGPoint]()
     weak var editor: SourceView?
+    weak var reviewInputArea: NSView?
     weak var preview: PaperView?
     weak var window: NSWindow?
 
@@ -116,6 +117,30 @@ final class Project: ObservableObject {
     @Published var masterID = ""
     @Published var sidebar = true
     @Published var showLineAuthors = false
+    @Published var suggesting = false
+    @Published var reviewView: ReviewView = .suggestions
+    var reviewTexts = [String: ReviewText]()
+    @Published var suggestions = [Suggestion]()
+    let reviewInbox = ReviewInbox()
+    @Published var unreadReviewIDs = Set<String>()
+    @Published var replyFocusID: String?
+    var revealReplyID: String?
+    @Published var reviewFilter = ReviewFilter()
+    @Published var reviewingVersion: String?
+    var reviewIndex: [String: ReviewLocation]?
+    lazy var reviewNotebook: ReviewNotebook = {
+        let account = ProjectLibrary.shared.account
+        let signedIn = remote != nil && account?.username == sync.str("username") && !sync.str("username").isEmpty
+        return ReviewNotebook(account: signedIn ? account : nil, scope: (remote?.id ?? "") + "/" + key)
+    }()
+    @Published var suggestionPanel: SuggestionPanelMode? {
+        didSet {
+            reviewingVersion = currentSuggestion?.version
+            replyFocusID = nil
+            revealReplyID = nil
+            editor?.needsDisplay = true
+        }
+    }
     @Published var pane: NavigationPane = .files
     @Published var layout: WorkspaceMode = .split
     private(set) var historyBrowser: FileHistory?
@@ -168,7 +193,9 @@ final class Project: ObservableObject {
     var liveName: String { status.obj("live").str("name") }
     var liveBranches: [LiveBranch] { status.obj("live").array("branches").map(LiveBranch.init) }
     var switchPending: Bool { status.flag("switchPending") }
-    var canEdit: Bool { !checkoutBlocked && !switchingBranch && active?.isSource == true }
+    var canEdit: Bool {
+        !checkoutBlocked && !switchingBranch && active?.isSource == true && !(suggesting && reviewView == .original)
+    }
     private var draftKey: String { liveID.isEmpty ? projectKey : projectKey + ".branch." + liveID }
     private var journalFolder: URL?
     var sync: JSON { status.obj("sync") }
@@ -217,7 +244,7 @@ final class Project: ObservableObject {
     }
     func file(_ id: String) -> ProjectFile? { files.first { $0.id == id } }
     func byPath(_ path: String) -> ProjectFile? { files.first { $0.path == path } }
-    var activeText: String { sources[activeID] ?? "" }
+    var activeText: String { visibleSource(activeID) ?? "" }
     var isPreviewStale: Bool { lastPDF != nil && (result?.pdf == nil || buildSerial > latestApplied) }
     init(root: URL, initialFile: String? = nil, remote: WorkspaceProject? = nil, access: FolderAccess? = nil) {
         self.root = root
@@ -232,6 +259,7 @@ final class Project: ObservableObject {
         if let n = defaults.object(forKey: "editor.fontSize") as? Double { fontSize = n }
         lineNumbers = defaults.object(forKey: "editor.lines") as? Bool ?? true
         softWrap = defaults.object(forKey: "editor.wrap") as? Bool ?? true
+        suggesting = defaults.bool(forKey: projectKey + ".suggesting")
         live = defaults.object(forKey: projectKey + ".live") as? Bool ?? true
         service.received = { [weak self] v in self?.receive(v) }
         service.disconnected = { [weak self] why in
@@ -259,6 +287,7 @@ final class Project: ObservableObject {
             return
         }
         editor?.vim.reset()
+        reviewNotebook.flush()
         closed = true
         resetPages()
         heartbeat?.invalidate()
@@ -355,6 +384,11 @@ final class Project: ObservableObject {
                 let old = status
                 status = msg
                 if old.str("rules") != msg.str("rules") { try refresh() }
+                if old.obj("sync").str("username") != sync.str("username")
+                    || old.obj("sync").str("room") != sync.str("room")
+                {
+                    refreshReviewInbox()
+                }
                 if old.flag("checkoutBlocked") != checkoutBlocked {
                     editor?.isEditable = canEdit
                     git.refresh()
@@ -411,10 +445,10 @@ final class Project: ObservableObject {
     private func applyIncoming(_ events: [JSON]) throws {
         editor?.vim.flushMapping()
         let selected = editor?.selectedRange() ?? NSRange(location: 0, length: 0)
-        let anchor = replica.anchor(activeID, selected)
+        let saved = anchor(activeID, selected)
         var changed = false
         for e in events { if try replica.receive(e.str("data")) { changed = true } }
-        if changed { try refresh(selection: replica.resolve(activeID, anchor), incoming: true) }
+        if changed { try refresh(anchored: saved, incoming: true) }
     }
     private func replayLocal(_ dir: URL) throws {
         try FileManager.default.createDirectory(
@@ -470,7 +504,11 @@ final class Project: ObservableObject {
             }
         }
     }
-    @discardableResult private func change(_ request: JSON) throws -> String {
+    @discardableResult func change(_ request: JSON) throws -> String {
+        try changeResult(request).str("id")
+    }
+
+    private func changeResult(_ request: JSON) throws -> JSON {
         if switchingBranch { throw CosetError("Wait for the branch switch to finish.") }
         if checkoutBlocked { throw CosetError(status.str("error")) }
         try replica.setWriter(sync.str("username"))
@@ -489,10 +527,13 @@ final class Project: ObservableObject {
             }
             deliver(delta, token: token)
         }
-        return result.str("id")
+        return result
     }
 
-    private func refresh(selection: NSRange? = nil, incoming: Bool = false) throws {
+    func refresh(selection: NSRange? = nil, anchored: AnchorPair? = nil, incoming: Bool = false) throws {
+        let priorInput = visibleSources
+        let hadDrafts = !reviewTexts.isEmpty
+        let saved = anchored ?? (selection == nil ? editor.flatMap { anchor(activeID, $0.selectedRange()) } : nil)
         let newFiles = try replica.entries(rules: status.str("rules"))
         let old = files
         if newFiles != files { files = newFiles }
@@ -506,6 +547,7 @@ final class Project: ObservableObject {
             }
         }
         sources = fresh
+        try reloadSuggestions()
         let available = Set(files.map(\.id))
         openIDs.removeAll { !available.contains($0) }
         histories = histories.filter { available.contains($0.key) }
@@ -527,54 +569,108 @@ final class Project: ObservableObject {
                 editor?.display(id: "", text: "", selection: nil)
             }
         } else {
-            editor?.display(id: activeID, text: activeText, selection: selection)
+            let mapped =
+                selection.map { activeReview?.range($0, toOriginal: false) ?? $0 } ?? resolve(activeID, saved)
+            editor?
+                .display(id: activeID, text: activeText, selection: mapped, selectEvenIfUnchanged: selection != nil)
         }
+        editor?.updateReviewDecorations(ifNeeded: true)
         if old.filter({ !$0.isSource }) != files.filter({ !$0.isSource }) { assetRevision += 1 }
         updateIndex()
-        if !incoming || old != newFiles { queueBuild(incoming: incoming) }
+        if hadDrafts || !reviewTexts.isEmpty {
+            // Accepting an already visible suggestion often leaves every TeX
+            // input unchanged. Keep both previews, zoom and scroll positions.
+            let structural =
+                old.map(\.path) != files.map(\.path)
+                || old.filter { !$0.isSource } != files.filter { !$0.isSource }
+            if !ready || structural
+                || files.contains(where: { file in
+                    guard file.isSource else { return false }
+                    guard let prior = priorInput[file.id], let next = visibleSource(file.id) else { return true }
+                    return !prior.sameSource(as: next)
+                })
+            {
+                queueBuild(incoming: incoming)
+            }
+        } else if !incoming || old != newFiles {
+            queueBuild(incoming: incoming)
+        }
         redrawPeers()
     }
 
-    func typed(range: NSRange, replacement: String, fullText: String) {
-        guard let current = active, current.isSource else { return }
-        let deleting = range.length >= 32 && replacement.isEmpty
-        let started = beginPageEdit(file: current.id, text: fullText, removingPassage: deleting)
+    /// Called only with approved-source offsets, including when undo runs
+    /// after a view or writing mode change. Draft text never goes to disk.
+    func writeApproved(_ edits: [SourceEdit], text: String, preview: String?) throws {
+        guard let current = active, current.isSource, !switchingBranch, !checkoutBlocked, !edits.isEmpty else {
+            throw CosetError("The source changed during editing.")
+        }
+        let deleting = edits.contains { $0.range.length >= 32 && $0.text.isEmpty }
+        let started = preview.map { beginPageEdit(file: current.id, text: $0, removingPassage: deleting) }
         do {
-            try change([
-                "op": "edit", "id": current.id, "start": range.location, "delete": range.length,
-                "text": replacement,
-            ])
-            sources[current.id] = fullText
-            queueBuild(removingPassage: deleting, startedPage: started)
-            scheduleIndex()
-            redrawPeers()
-        } catch {
-            pageVersion += 1
-            paper?.surface.committed(nil)
-            self.error(error)
-            editor?.display(id: activeID, text: activeText, selection: nil)
-        }
-    }
-    func applyEdits(_ edits: [SourceEdit], to file: String, fullText: String) throws {
-        guard activeID == file, active?.isSource == true else {
-            throw CosetError("The file changed during editing.")
-        }
-        let changes: [JSON] = edits.map {
-            ["start": $0.range.location, "delete": $0.range.length, "text": $0.text]
-        }
-        let started = beginPageEdit(file: file, text: fullText)
-        do {
-            try change(["op": "batchEdit", "id": file, "edits": changes])
+            if edits.count == 1, let edit = edits.first {
+                try change([
+                    "op": "edit", "id": current.id, "start": edit.range.location,
+                    "delete": edit.range.length, "text": edit.text,
+                ])
+            } else {
+                let changes: [JSON] = edits.map {
+                    ["start": $0.range.location, "delete": $0.range.length, "text": $0.text]
+                }
+                try change(["op": "batchEdit", "id": current.id, "edits": changes])
+            }
         } catch {
             pageVersion += 1
             paper?.surface.committed(nil)
             throw error
         }
-        sources[file] = fullText
-        queueBuild(startedPage: started)
+        sources[current.id] = text
+        reviewIndex = nil
+        if suggestions.contains(where: { $0.pending && !$0.isComment && $0.anchor.file == current.id }) {
+            rebuildReviewText(current.id)
+        }
+        let exact = preview?.sameSource(as: activeText) == true
+        queueBuild(removingPassage: deleting, startedPage: exact ? started : nil)
         scheduleIndex()
         redrawPeers()
     }
+
+    /// The author gets the normal preview timing. All review metadata,
+    /// including undo, uses the same durable journal as approved edits.
+    func writeProposals(_ commands: [JSON], preview: String?, deleting: Bool) throws -> [String] {
+        let started = preview.map { beginPageEdit(file: activeID, text: $0, removingPassage: deleting) }
+        let before = activeText
+        do {
+            let response = try changeResult([
+                "op": "track", "id": activeID, "edits": commands,
+                "time": Int(Date().timeIntervalSince1970 * 1000),
+            ])
+            let changed = response["threads"] as? [String]
+            try reloadSuggestions(tracked: changed)
+            let exact = preview?.sameSource(as: activeText) == true
+            if started != nil || !before.sameSource(as: activeText) {
+                queueBuild(removingPassage: deleting, startedPage: exact ? started : nil)
+                scheduleIndex()
+            }
+            redrawPeers()
+            return changed ?? []
+        } catch {
+            pageVersion += 1
+            paper?.surface.committed(nil)
+            throw error
+        }
+    }
+
+    func changePreviewSource() {
+        updateIndex()
+        // An export fallback or a late result must never cross from the
+        // proposed version to Original, or back, after a failed compilation.
+        verifiedPDF = nil
+        buildSerial += 1
+        latestApplied = buildSerial
+        building = false
+        queueBuild()
+    }
+
     func makeFile(_ path: String, text: String = "") throws {
         try validateName(path)
         guard text.utf8.count <= 4 * 1024 * 1024, !text.utf8.contains(0) else {
@@ -604,7 +700,7 @@ final class Project: ObservableObject {
             if let editor, !activeID.isEmpty {
                 if editor.vim.enabled { vimMarks.set("\"", at: editor.selectedRange().location, in: self) }
                 savedPositions[activeID] = editor.selectedRange()
-                savedMarks[activeID] = replica.anchor(activeID, editor.selectedRange())
+                savedMarks[activeID] = anchor(activeID, editor.selectedRange())
                 scrollPositions[activeID] = editor.visibleRect.origin
             }
             activeID = id
@@ -744,6 +840,7 @@ extension Project {
 
     private func changeBranch(_ request: JSON) {
         guard !closed, !switchingBranch, ready else { return }
+        reviewNotebook.flush()
         guard !joinInProgress, isConnected, !git.busy, !exporting, editor?.hasMarkedText() != true else {
             issue = "Finish editing and wait for any active Git operation or export to complete."
             return
@@ -798,7 +895,7 @@ extension Project {
         if ready {
             if let editor, !activeID.isEmpty {
                 savedPositions[activeID] = editor.selectedRange()
-                savedMarks[activeID] = replica.anchor(activeID, editor.selectedRange())
+                savedMarks[activeID] = anchor(activeID, editor.selectedRange())
                 scrollPositions[activeID] = editor.visibleRect.origin
             }
             draftViews[liveID] = DraftView(
@@ -833,6 +930,12 @@ extension Project {
         histories.values.forEach { $0.removeAllActions() }
         histories.removeAll()
         undoPositions = UndoPositions()
+        reviewTexts.removeAll()
+        reviewIndex = nil
+        reviewFilter = ReviewFilter()
+        unreadReviewIDs = []
+        suggestions = []
+        suggestionPanel = nil
         peers = []
         outbox.removeAll()
         pendingOrder.removeAll()
@@ -883,9 +986,11 @@ extension Project {
             "file": f.id, "name": String(displayName.prefix(50)), "session": session, "seq": presenceCounter,
         ]
         if editor?.vim.awaitingReplacement == true { info["replacing"] = true }
-        if f.isSource, let mark = replica.anchor(f.id, editor?.selectedRange() ?? NSRange(location: 0, length: 0)) {
+        if f.isSource, let mark = anchor(f.id, editor?.selectedRange() ?? NSRange(location: 0, length: 0)) {
             info["a"] = mark.a
             info["b"] = mark.b
+            if let pin = mark.first { info["first"] = ["thread": pin.thread, "offset": pin.offset] as JSON }
+            if let pin = mark.last { info["last"] = ["thread": pin.thread, "offset": pin.offset] as JSON }
         }
         service.send(["op": "presence", "value": info])
     }
@@ -916,14 +1021,14 @@ extension Project {
     func redrawPeers() {
         editor?.remoteSelections = peers.filter { $0.file == activeID }
             .compactMap { peer in
-                guard let range = replica.resolve(activeID, peer.mark) else { return nil }
+                guard let range = resolve(activeID, peer.mark) else { return nil }
                 return (peer, range)
             }
     }
     func locate(_ p: Peer) {
         select(p.file)
         DispatchQueue.main.async { [weak self] in
-            if let range = self?.replica.resolve(p.file, p.mark) { self?.editor?.showRange(range, select: false) }
+            if let range = self?.resolve(p.file, p.mark) { self?.editor?.showRange(range, select: false) }
         }
     }
 
@@ -1043,13 +1148,18 @@ extension Project {
         guard live, let active, active.isTeX else { return nil }
         return TypesetFocus(path: active.path, line: line)
     }
-    func buildInput(full: Bool, proposed: (file: String, text: String)? = nil) -> BuildInput? {
+    func buildInput(
+        full: Bool, proposed: (file: String, text: String)? = nil,
+        edition: PDFEdition? = nil
+    ) -> BuildInput? {
         guard let master else { return nil }
         var source = [String: Data]()
         var assets = [String: String]()
         for f in files {
             if f.isSource {
-                let text = proposed.flatMap { $0.file == f.id ? $0.text : nil } ?? sources[f.id] ?? ""
+                let include = edition.map { $0 == .proposed } ?? (reviewView != .original)
+                let preview = include ? reviewTexts[f.id]?.text : nil
+                let text = proposed.flatMap { $0.file == f.id ? $0.text : nil } ?? preview ?? sources[f.id] ?? ""
                 source[f.path] = Data(text.utf8)
             } else {
                 assets[f.path] = f.asset
@@ -1069,6 +1179,7 @@ extension Project {
         building = true
         buildSerial += 1
         let serial = buildSerial
+        let containsDrafts = showingProposals
         typesetter.submit(input, focus: typesetFocus) { [weak self] result in
             guard let self, !self.closed, self.master?.path == input.master else { return }
             if serial == self.buildSerial { self.building = false }
@@ -1090,7 +1201,9 @@ extension Project {
                     self.pdfVersion = version
                     self.lastPDF = pdf
                 }
-                if !result.accelerated { self.verifiedPDF = pdf }
+                // A failed future export of approved text must never use
+                // a PDF containing suggestions that were later rejected.
+                if !result.accelerated && !containsDrafts { self.verifiedPDF = pdf }
                 self.latestApplied = serial
             } else if version == self.pageVersion {
                 self.paper?.surface.clear()
@@ -1135,18 +1248,29 @@ extension Project {
         }
     }
     func export() {
-        guard !exporting, let input = buildInput(full: true) else { return }
+        guard !exporting, let plan = ReviewExport(self) else { return }
+        let choice = PDFExportChoice(plan)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = name + ".pdf"
-        let fallback = result?.pdf == nil ? verifiedPDF : nil
+        let fallback = result?.pdf == nil && !plan.hasEdits ? verifiedPDF : nil
         panel.title = fallback == nil ? "Export PDF" : "Export last successful PDF"
-        panel.message =
-            fallback == nil
-            ? "Coset will typeset a clean copy of this version."
-            : "The current source has errors. This exports the previous successful build."
+        if plan.proposed != nil {
+            panel.message = "Choose which version of the paper to typeset."
+            let options = NSHostingView(rootView: PDFExportOptions(choice: choice))
+            options.frame = NSRect(x: 0, y: 0, width: 384, height: 94)
+            panel.accessoryView = options
+        } else if plan.held > 0 {
+            panel.message = "Exporting the approved paper. All pending changes are held for review."
+        } else {
+            panel.message =
+                fallback == nil
+                ? "Coset will typeset a clean copy of this version."
+                : "The current source has errors. This exports the previous successful build."
+        }
         let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
+            let input = plan.input(choice.edition)
             self.exporting = true
             self.notify(fallback == nil ? "Typesetting for export…" : "Exporting previous PDF…")
             DispatchQueue.global(qos: .userInitiated)
@@ -1192,7 +1316,7 @@ extension Project {
         cancelIndex()
         let revision = indexRevision
         let text = activeText
-        let snapshot = sources
+        let snapshot = visibleSources
         let order = files.filter { $0.id == masterID } + files.filter { $0.id != masterID }
         let work = DispatchWorkItem { [weak self] in
             let count = text.split(whereSeparator: \.isWhitespace).count
@@ -1240,7 +1364,7 @@ extension Project {
         }
         var list = [Location]()
         for f in files where f.isSource {
-            let rows = (sources[f.id] ?? "").components(separatedBy: "\n")
+            let rows = (visibleSource(f.id) ?? "").components(separatedBy: "\n")
             for (i, s) in rows.enumerated() where s.localizedCaseInsensitiveContains(search) {
                 list.append(
                     Location(

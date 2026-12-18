@@ -77,10 +77,12 @@ struct PageTests {
         #expect(document.numberOfPages == 5)
         for text in [
             "The changed statement.", #"\unknowncontrolsequence"#, #"A valid $\mathbb{Z}$ and $G/H$."#,
+            #"\texttt{unfinished"#, #"\texttt{first code}"#, #"\textbf{bold}"#, #"\textit{italic}"#,
+            #"\textbf{\texttt{nested}} \emph{emphasis}"#, #"{\tt mono} {\bf bold} {\it italic}"#,
             #"Unclosed $x"# + "\n\n", "A third revision with Æ, é and ü.", "Only the original paragraph.",
         ] {
             let frame = try await render(snapshot(text), in: session)
-            if text.contains("unknown") || text.contains("Unclosed") {
+            if text.contains("unknown") || text.contains("Unclosed") || text.contains("unfinished") {
                 #expect(frame == nil)
                 continue
             }
@@ -219,8 +221,8 @@ struct PageTests {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         try #require(session.canResumeDocument)
-        let whole = snapshot("This sentence belongs to the whole document.")
-        let foreground = snapshot("The visible page has a different and more recent sentence.")
+        let whole = snapshot(#"This sentence belongs to the \texttt{whole} document."#)
+        let foreground = snapshot(#"The visible page has a \textit{different} and \textbf{more recent} sentence."#)
         let results = AsyncStream<TypesetResult> { stream in
             session.submit(whole, focus: focus) { result in
                 stream.yield(result)

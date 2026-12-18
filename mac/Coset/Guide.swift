@@ -81,6 +81,14 @@ struct Guide: View {
                 "Enter a one-time activation key and choose a username. Your account is saved to this Mac’s login Keychain. Only the server operator can issue keys. The service deletes each key when registration succeeds."
             )
             block(
+                "Keep access to your account",
+                "In Projects, open Account → Create Recovery File. Save the encrypted file outside your papers and keep the code separately, for example in a password manager. Anyone with both can use your account. Verify the file now or use Verify File later. You can verify offline."
+            )
+            block(
+                "Move to another Mac",
+                "Check for pending uploads before moving. Back up local files, unsent work, private drafts and Git history separately. On a Mac with no Coset account or activation in progress, choose Restore Account on the activation screen. Enter the file and code, confirm your username online, then open a project in a new empty folder. Other Macs stay signed in."
+            )
+            block(
                 "Create a project",
                 "Open Projects (⌘O), click New Project and give your paper a name. The new project includes main.tex. Pick a working folder now or click Open later. Coset remembers your choice."
             )
@@ -102,6 +110,26 @@ struct Guide: View {
             block(
                 "Follow a coauthor",
                 "Click a coauthor’s initial to find their cursor. Cursor positions and selections are temporary. To keep syncing after quitting, enable background sync in People. The menu bar controls active folders."
+            )
+            block(
+                "Suggest changes",
+                "Choose Suggesting above the source or press ⇧⌘K. Edit normally, including with Vim. Your changes appear as you type. In Suggestions, deletions are crossed out and insertions are underlined in the writer’s color. Proposed hides these marks. Both show the proposed PDF. Use Original for the approved source and PDF."
+            )
+            block(
+                "Discuss and review",
+                "Click a coauthor’s change or Option-click your own. Reply, accept or reject. Select a passage and press ⌥⌘K to leave a comment. Open View → Suggestions and use ⌃⌘↓ or ⌃⌘↑ to step through discussions. Unread shows new activity from other writers. Escape keeps an unsent comment or reply in Drafts. In a local folder without an account, drafts last until you close the project."
+            )
+            block(
+                "Ask a coauthor",
+                "Type @username in a comment or reply, or choose a project member with the @ button. Everyone on the paper can read the message. Use the review filter Mentions of me to find requests addressed to you. Unread also tells you when someone reviews your work. The discussion names the reviewer and Line Authors credits the writer."
+            )
+            block(
+                "When a passage changes",
+                "Click the held count to compare overlapping suggestions. Reject one alternative to review the other. If a comment loses its passage, select the new words in the same file, click Reattach and check both quotations. You can reopen resolved comments from Closed."
+            )
+            block(
+                "Choose what to share",
+                "Suggestions sync as you type. Acceptance puts them in your local files and Git. Other editors still change the approved source directly. With pending changes, Export PDF lets you choose Original or Proposed. Neither PDF includes comments or review marks."
             )
             block(
                 "Offline and removal",
@@ -202,6 +230,10 @@ struct Guide: View {
             block(
                 "Edit a proof",
                 "Use ciw to replace a word or ci{ to change the contents of braces. Type / followed by text and Return to search. Press n or N to move through matches. Use u to undo your own edits and Control-R to redo."
+            )
+            block(
+                "Record a macro",
+                "Type qa in Normal mode to record. Press q in Normal mode to stop. Use @a to play it, @@ to repeat or 3@a to play it three times. Use qA to append. In Suggesting mode the edits appear as suggestions. The keys you recorded stay in this editor."
             )
             block(
                 "Find the other end",
