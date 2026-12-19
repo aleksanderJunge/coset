@@ -1,5 +1,6 @@
 pub mod agent;
 mod branches;
+mod comparison;
 pub mod directory;
 pub mod disk;
 mod history;

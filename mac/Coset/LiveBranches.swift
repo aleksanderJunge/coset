@@ -67,7 +67,17 @@ struct LiveBranchPanel: View {
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(p.liveBranches) { branch in
-                                row(branch).id(branch.id)
+                                HStack(spacing: 5) {
+                                    row(branch)
+                                    if !branch.id.isEmpty && branch.parent == p.liveID && !p.switchPending {
+                                        Button("Compare…") { p.compareBranch(branch) }
+                                            .buttonStyle(OutlineButton())
+                                            .disabled(p.switchingBranch || !p.isConnected || p.joinInProgress)
+                                            .help("Review changes from \(branch.name) without switching branches")
+                                            .accessibilityLabel("Compare \(branch.name) with \(p.liveName)")
+                                    }
+                                }
+                                .padding(.trailing, 4).id(branch.id)
                             }
                         }
                         .padding(5)

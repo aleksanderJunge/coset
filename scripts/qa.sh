@@ -2,7 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build
-export COSET_HOME="$(mktemp -d "$PWD/.build/qa-XXXXXX")"
+# The sample project must not inherit the source repository's checkout.
+# A later test intentionally initializes its own Git repository.
+tmp_root="${TMPDIR:-/tmp}"
+COSET_HOME="$(mktemp -d "${tmp_root%/}/coset-qa-XXXXXX")"
+export COSET_HOME
 build=QA
 record=last-qa
 if [[ "${1:-}" == "--integration" && -x .build/Checks/Coset.app/Contents/MacOS/Coset ]]; then

@@ -320,7 +320,121 @@ def offline_names(tmp):
     print("ok  Simultaneous offline forks with the same name retain independent edits and Git refs", flush=True)
 
 
+def compare_passages(tmp):
+    """A revision on one Mac is not a revision on another Mac."""
+    r.ENV["COSET_HOME"] = str(tmp / "private")
+    db = tmp / "relay.sqlite"
+    r.relay(db)
+    _, access = r.fixture(db)
+    writers = []
+    for member in "abc":
+        folder = tmp / member
+        folder.mkdir()
+        writers.append(Writer(connect(folder, access[member])))
+    a, b, c = writers
+    merged(writers, "The field is quiet.")
+    original = (Path(__file__).resolve().parents[1] / "demo/sections/counting.tex").read_text()
+    path = "sections/counting.tex"
+    (a.path / "sections").mkdir()
+    (a.path / path).write_text(original)
+    (a.path / "notes.txt").write_text("A lemma.\n")
+    (a.path / "plot.pdf").write_bytes(b"old figure")
+    a.request("flush")
+    r.wait_for(lambda: all((w.path / path).read_text() == original and (w.path / "plot.pdf").exists()
+                           and w.synced() for w in writers))
+    ids = {f["path"]: f["id"] for f in a.request("files")["files"]}
+    key = ids[path]
+    initial = repository(b, "trunk")
+    git(b.path, "add", path)  # A staged file is not a barrier to reading or suggesting.
+    index = git(b.path, "ls-files", "-s")
+    b.request("pause")
+    r.wait_for(lambda: not b.request("status")["sync"]["online"])
+    edit(b, ids["main.tex"], 0, "% offline on main\n")
+    edit(a, key, 0, "% exactly at the fork\n")
+    a.request("createBranch", name="proof")
+    source = a.active
+    proof = original.split("\\begin{proof}\n")[1].split("\n\\end{proof}")[0]
+    new = "Left multiplication is bijective.\n% 🌿 e\u0301\nCount the cosets."
+    question = "Prove that $aH$"
+
+    def rewrite(w, old, text):
+        value = w.request("text", id=key)
+        start = utf16(value["text"][:value["text"].index(old)])
+        w.request("edit", id=key, start=start, delete=utf16(old), text=text, seq=value["seq"])
+        w.request("flush")
+
+    rewrite(a, proof, new)
+    rewrite(a, question, "Verify that $aH$")
+    edit(a, ids["notes.txt"], 0, "Compare this too.\n")
+    (a.path / "plot.pdf").write_bytes(b"new figure")
+    (a.path / "added.tex").write_text("Child only")
+    a.request("flush")
+    b.request("resume")
+
+    def compare(w):
+        return w.request("compareBranch", **{"from": source})
+
+    def passages(w):
+        return next((f["passages"] for f in compare(w)["files"] if f["id"] == key), [])
+
+    r.wait_for(lambda: all("proof" in w.branches() and len(passages(w)) == 2 and w.synced()
+                           for w in (b, c)), msg="exact common fork on both readers")
+    assert {f["id"] for f in compare(b)["files"]} == {key, ids["notes.txt"]}
+    assert passages(b) == passages(c)
+    proof_row, exercise = passages(b)
+    assert not proof_row["conflict"] and not exercise["conflict"]
+    assert "🌿 e\u0301" in proof_row["replacement"]
+    args = {"from": source, "id": key, "token": proof_row["token"]}
+    r.denied(a, "compareBranch", **{"from": source})
+    r.denied(b, "compareBranch", **{"from": ""})
+    b.request("pause")
+    r.wait_for(lambda: not b.request("status")["sync"]["online"])
+    intro = "% 🌳 On main\n% Another line\n% And another\n"
+    edit(b, key, 0, intro)
+    before = (b.path / path).read_bytes()
+    seq = b.request("status")["seq"]
+    assert passages(b)[0]["token"] == args["token"]
+    assert b.request("status")["seq"] == seq and b.active == ""
+    r.denied(b, "suggestBranch", **dict(args, token="invalid", explicit=True))
+    # Supply bogus offsets and payload. The worker must derive the edit itself.
+    proposal = b.request("suggestBranch", **args, start=0, replacement="attack", username="ada")
+    assert proposal["thread"] == proof_row["thread"]
+    r.denied(b, "suggestBranch", **args)
+    assert "already" in passages(b)[0]["blocked"]
+    assert not passages(b)[1]["blocked"]
+    assert b.request("flush")["seq"] == seq + 1
+    assert (b.path / path).read_bytes() == before
+    assert git(b.path, "branch", "--show-current") == "trunk"
+    assert git(b.path, "rev-parse", "HEAD") == initial and git(b.path, "ls-files", "-s") == index
+    assert (b.path / "plot.pdf").read_bytes() == b"old figure" and not (b.path / "added.tex").exists()
+    assert not (c.path / ".git").exists() and not passages(c)[0]["blocked"]
+    b.request("resume")
+    r.wait_for(lambda: passages(c)[0]["blocked"] and (c.path / path).read_bytes() == before,
+               msg="one pending review after reconnect")
+    r.denied(c, "suggestBranch", **args)
+    rewrite(a, "Count the cosets.", "A different argument.")
+    r.wait_for(lambda: "different" in passages(c)[0]["replacement"])
+    assert "overlap" in passages(c)[0]["blocked"]
+    r.denied(c, "suggestBranch", **args)
+    stale = dict(args, token=exercise["token"])
+    rewrite(c, question, "Decide whether $aH$")
+    r.denied(c, "suggestBranch", **stale, explicit=True)
+    conflict = passages(c)[1]
+    assert conflict["conflict"] and not conflict["blocked"]
+    conflict_args = dict(args, token=conflict["token"])
+    r.denied(c, "suggestBranch", **conflict_args)
+    rewrite(a, "Verify that", "Check whether")
+    r.wait_for(lambda: passages(c)[1]["token"] != conflict["token"])
+    r.denied(c, "suggestBranch", **conflict_args, explicit=True)
+    conflict_args["token"] = passages(c)[1]["token"]
+    c.request("suggestBranch", **conflict_args, explicit=True)
+    r.denied(c, "suggestBranch", **conflict_args, explicit=True)
+    assert "Decide whether" in (c.path / path).read_text() and "Check whether" in (a.path / path).read_text()
+    print("ok  Fork-relative suggestions, stale conflicts, Unicode, staged Git, offline review and reconnect", flush=True)
+
+
 if __name__ == "__main__":
     isolated(drafts)
     isolated(checkout_guards)
     isolated(offline_names)
+    isolated(compare_passages)

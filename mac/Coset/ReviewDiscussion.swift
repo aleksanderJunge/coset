@@ -311,6 +311,11 @@ struct SuggestionDetail: View {
             ToolButton("chevron.left", "All discussions", small: true) {
                 p.showReviewList(p.reviewFilter)
             }
+            if p.branchReturn != nil {
+                Button("Back to writing") { p.returnToWriting() }
+                    .buttonStyle(.plain).foregroundStyle(Paint.accent).font(.system(size: 12, weight: .medium))
+                Rule(vertical: true).frame(height: 13)
+            }
             let caption = p.reviewLocation(row)
             Button {
                 p.revealSuggestion(row)

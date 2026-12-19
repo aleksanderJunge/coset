@@ -149,10 +149,13 @@ final class Project: ObservableObject {
     private(set) var historyBrowser: FileHistory?
     private(set) var timeline: ProjectTimeline?
     var labelDraft: ReferenceLabelDraft?
+    @Published var branchComparison: BranchComparison?
+    @Published var branchReturn: BranchReading?
     @Published var sheet: PresentedSheet? {
         didSet {
             if sheet != nil { references.dismiss() }
             if sheet != .addLabel { labelDraft = nil }
+            if sheet != .branches { branchComparison = nil }
             if sheet != .history { historyBrowser = nil }
             if sheet != .projectHistory { timeline = nil }
         }
@@ -944,6 +947,8 @@ extension Project {
     }
 
     private func resetDraft(to id: String) {
+        branchComparison = nil
+        branchReturn = nil
         let nextKey = id.isEmpty ? projectKey : projectKey + ".branch." + id
         if ready {
             if let editor, !activeID.isEmpty {
@@ -1395,7 +1400,7 @@ extension Project {
         indexWork = work
         indexQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
-    private static func headings(in order: [ProjectFile], sources: [String: String]) -> [Location] {
+    static func headings(in order: [ProjectFile], sources: [String: String]) -> [Location] {
         let pattern =
             #"(?m)^[ \t]*\\(title|chapter|part|section|subsection|subsubsection)\*?(?:\[[^\]\n]*\])?\{([^}\n]+)\}"#
         let regex = try! NSRegularExpression(pattern: pattern)

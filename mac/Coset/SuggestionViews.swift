@@ -5,6 +5,11 @@ struct SuggestionTools: View {
     @ObservedObject var p: Project
     var body: some View {
         HStack(spacing: 2) {
+            if let back = p.branchReturn {
+                ToolButton("arrow.uturn.backward", "Back to writing in \(back.name)", small: true) {
+                    p.returnToWriting()
+                }
+            }
             Menu {
                 Picker("Writing mode", selection: Binding(get: { p.suggesting }, set: p.setSuggesting)) {
                     Label("Editing", systemImage: "pencil").tag(false)

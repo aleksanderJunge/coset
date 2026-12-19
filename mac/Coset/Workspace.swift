@@ -198,6 +198,7 @@ struct SourcePane: View {
                     SuggestionDrawer(p: p, panel: panel)
                         .frame(height: height)
                         .background(Paint.bar)
+                        .onAppear { p.keepReviewVisible() }
                         .onChange(of: geo.size) { _, _ in p.keepReviewVisible() }
                         .onChange(of: height) { _, _ in p.keepReviewVisible() }
                 }

@@ -419,9 +419,12 @@ mod tests {
         let mut unrelated = Replica::new();
         unrelated.new_text("other.tex", "Later on main")?;
         b.append(CHANGE, &unrelated.snapshot(), None)?;
+        assert!(b.fork_heads(&fork.branch.id).is_err());
         assert!(b.select_branch(&fork.branch.id).is_err());
         assert!(b.branch_id().is_empty());
         b.append(CHANGE, &initial, Some("relay"))?;
+        assert_eq!(b.fork_heads(&fork.branch.id)?, source.version());
+        assert!(b.branch_id().is_empty());
         b.select_branch(&fork.branch.id)?;
         let mut doc = b.load()?;
         assert_eq!(doc.entries()?.len(), 1);
@@ -435,10 +438,12 @@ mod tests {
         assert!(b.contains(CHANGE, &digest(&initial))?);
         let nested = b.fork_for("nested", None)?;
         b.publish_fork(&nested)?;
+        assert_eq!(b.fork_heads(&nested.branch.id)?, doc.version());
         b.select_branch(&nested.branch.id)?;
         assert!(b.contains(CHANGE, &digest(&edit))?);
         assert_eq!(b.load()?.text(&id)?, "Base plus proof");
         b.select_branch("")?;
+        assert!(b.fork_heads(&nested.branch.id).is_err());
         assert!(!b.contains(CHANGE, &digest(&edit))?);
         assert_eq!(b.load()?.text(&id)?, "Base");
         Ok(())

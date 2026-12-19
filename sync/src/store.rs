@@ -290,17 +290,56 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<Replica> {
-        let (seq, mut doc) = match self.load_checkpoint()? {
+        let (seq, doc) = match self.load_checkpoint()? {
             Some((seq, data)) => (
                 seq,
                 Replica::load(&data).context("Corrupt local checkpoint")?,
             ),
             None => (0, Replica::new()),
         };
-        let mut stmt = self
-            .0
-            .prepare("SELECT data,hash FROM live_events WHERE seq>? ORDER BY seq")?;
-        let mut rows = stmt.query([seq])?;
+        self.replay(
+            doc,
+            "SELECT data,hash FROM live_events WHERE seq>? ORDER BY seq",
+            [seq],
+        )
+    }
+
+    /// The fork is a set of transport digests, not a prefix of the local
+    /// journal. Use the parent's view so an unrelated packet cannot fill a gap.
+    pub(crate) fn fork_heads(&self, child: &str) -> Result<coset_core::Version> {
+        self.verify_branch(child)?;
+        let complete: bool = self.0.query_row(
+            "SELECT expected=(SELECT count(*) FROM live_events e JOIN live_inherited b
+                ON e.packet=b.packet WHERE b.branch=?1)
+             FROM live_forks WHERE id=?1 AND parent=?2",
+            params![child, self.branch_id()],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            complete,
+            "The original fork is missing changes on this Mac. Reconnect and finish syncing."
+        );
+        let mut base = self.replay(
+            Replica::new(),
+            "SELECT e.data,e.hash FROM live_events e JOIN live_inherited b ON e.packet=b.packet
+             WHERE b.branch=? ORDER BY e.seq",
+            [child],
+        )?;
+        ensure!(
+            !base.missing_dependencies(),
+            "The original fork is incomplete. Reconnect and finish syncing."
+        );
+        Ok(base.version())
+    }
+
+    fn replay(
+        &self,
+        mut doc: Replica,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Replica> {
+        let mut stmt = self.0.prepare(sql)?;
+        let mut rows = stmt.query(params)?;
         let mut page = Vec::new();
         let mut size = 0;
         while let Some(row) = rows.next()? {

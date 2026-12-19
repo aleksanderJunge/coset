@@ -71,6 +71,16 @@ While blocked, incoming project records still reach the local journal. The edito
 
 The Git panel runs explicit operations at the project root. For a chapter within a larger repository, use the repository's own tools to avoid committing a parent index from the chapter. Pull, reset, merge or a single-file checkout on the same branch can change the shared draft. For an isolated experiment use a separate working tree outside the shared folder. See the [two-writer branch test](../tests/checkout.py).
 
+## Branch suggestions
+
+The folder service handles `compareBranch` on its bounded history worker. A read-only SQLite transaction fixes one local snapshot. `Store::fork_heads` replays the child's recorded inherited packet digests through the direct parent's journal. This reconstructs Automerge heads without relying on another Mac's sequence numbers. Both current replicas must contain those heads and have no missing dependencies. Existing text files are joined by ID across all three versions.
+
+`Replica::compare_passages` walks UTF-16 patches from the fork to each approved tip, follows surviving characters and splits pasted replacements at distinctive lines. A parent-only insertion shifts later ranges. Overlapping ranges require an explicit decision. Under-specified placement, size limits and pending replacements are held for review. Snapshots include the destination text so **Result** can apply just one edit privately on a worker.
+
+`suggestBranch` takes an opaque passage token. The worker recomputes the comparison, checks the token and creates an ordinary tracked suggestion on its private replica. The sole folder writer scans for external saves and verifies the parent branch, heads, child edit watermark, policy and writer before journaling that delta. The tracked key derives from the child identity, file, fork span and child wording. Retries therefore resolve to the same review thread. No new relay record or merge operation is involved. Service generation 9 uses the existing graceful handover from an older helper.
+
+See [Branch suggestions](BranchSuggestions.md) for the walkthrough, fallback cases and test commands.
+
 ## Project History in 0.5
 
 The service already stores encrypted changes and content-addressed assets in its ordered relay log. The [relay](../sync/src/relay.rs) adds a receipt for each new record, including project creation. It writes the authenticated uploader and server time in milliseconds to `frame_info` in the same SQLite transaction. A duplicate upload never changes the receipt. The uploader can be the coauthor who supplied the record after recovery. Receipt time orders neither authorship nor offline composition. Old records have no receipt metadata.

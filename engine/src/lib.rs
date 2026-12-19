@@ -17,6 +17,7 @@ use automerge::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub use suggestions::Passage;
 use unicode_normalization::UnicodeNormalization;
 
 pub fn encode(v: &[u8]) -> String {

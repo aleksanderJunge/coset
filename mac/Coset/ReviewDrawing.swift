@@ -36,6 +36,9 @@ final class ReviewDrawing {
             guard !editor.hasMarkedText(), let width = editor.textContainer?.containerSize.width, width != lastWidth
             else { return }
             editor.updateReviewDecorations()
+            // A deletion that no longer fits inline reserves an extra row.
+            // Recheck the active discussion after TextKit has that final layout.
+            if editor.project?.editor === editor { editor.project?.keepReviewVisible() }
         }
     }
 

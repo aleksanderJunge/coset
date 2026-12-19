@@ -12,7 +12,12 @@ struct SheetContent: View {
             case .share: SharePanel(p: p)
             case .log: BuildLog(p: p)
             case .git: GitReview(p: p, git: p.git)
-            case .branches: LiveBranchPanel(p: p, git: p.git)
+            case .branches:
+                if let comparison = p.branchComparison {
+                    BranchComparisonPanel(p: p, review: comparison)
+                } else {
+                    LiveBranchPanel(p: p, git: p.git)
+                }
             case .newFile, .rename, .delete: FileSheet(p: p, action: sheet)
             case .settings: SettingsSheet(p: p)
             case .marks: VimMarksPanel(project: p, marks: p.vimMarks)

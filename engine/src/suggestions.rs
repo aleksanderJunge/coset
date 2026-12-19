@@ -4,6 +4,8 @@ use super::*;
 use automerge::transaction::CommitOptions;
 use serde_json::{json, Value};
 
+mod branch;
+pub use branch::Passage;
 mod comments;
 mod tracked;
 use tracked::TRACKED;

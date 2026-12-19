@@ -40,6 +40,7 @@ enum Query {
     Text(i64),
     Blame,
     Project(timeline::Request),
+    Compare(crate::comparison::Request),
 }
 
 impl Reader {
@@ -53,6 +54,11 @@ impl Reader {
         let id = request["id"].as_str().unwrap_or_default();
         let through = folder.store.latest()?;
         let query = if matches!(
+            request["op"].as_str(),
+            Some("compareBranch" | "suggestBranch")
+        ) {
+            Query::Compare(crate::comparison::Request::parse(request)?)
+        } else if matches!(
             request["op"].as_str(),
             Some("history" | "revision" | "blame")
         ) {
@@ -118,6 +124,9 @@ fn start(path: PathBuf) -> Result<SyncSender<Job>> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job
                     .query
                 {
+                    Query::Compare(request) => {
+                        request.read(&path, &job.branch, &Policy::parse(&job.rules)?)
+                    }
                     Query::Project(request) => {
                         project.read(&path, request, &Policy::parse(&job.rules)?)
                     }
@@ -430,7 +439,7 @@ impl Index {
         let policy = Policy::parse(&job.rules)?;
         let revs = &self.revisions;
         match job.query {
-            Query::Project(_) => unreachable!("routed to project index"),
+            Query::Project(_) | Query::Compare(_) => unreachable!("routed to project index"),
             Query::Blame => self.blame(path, job, &policy),
             Query::Text(seq) => {
                 let Ok(index) = revs.binary_search_by_key(&seq, |r| r.seq) else {

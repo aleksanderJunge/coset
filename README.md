@@ -153,6 +153,12 @@ Choose **File → Live Branches** or click the branch name beside the project ti
 - **Before switching**, finish a merge or other Git operation, commit or unstage staged changes, and review any held saves. Save external buffers first and reload them after switching. Coset checks for stale external text, but an ordinary file does not record where an edit began.
 - **Switching in Terminal** pauses Coset until you restore the pinned Git branch. Switching inside Coset coordinates the checkout with live sync. Automatic merging between live branches is outside this preview.
 
+### Suggest a passage from a live branch
+
+On the parent draft, choose **File → Live Branches** and click **Compare…** beside a direct child. The comparison stays on this Mac. Select a passage to read the approved versions, inspect **Common original** or choose **Result** to read the destination file with only that passage changed. **Refresh** checks both drafts again.
+
+Choose **Suggest on main** to bring the passage into the usual review tools. If both drafts changed it, inspect the result first or choose **Keep main**. Discussion and acceptance happen on the parent. The other draft remains independent. **Back to writing** restores your previous tab and reading position. See [the two-writer example and limits](docs/BranchSuggestions.md).
+
 ### Git and the working folder
 
 Open **View → Source Control** to review changes, commit selected files, push or fast-forward a clean working tree. When files are staged, the commit uses the staged contents. Commits, Git branch references, credentials and remotes stay on your Mac unless you explicitly use Git to share them. Git needs the system Git tools. Configure remotes and credentials separately.

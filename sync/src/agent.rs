@@ -59,6 +59,7 @@ enum Request {
     Attach(String, Outbox),
     Line(String, Value),
     Detach(String),
+    Proposal(String, Value, Result<Value>),
 }
 async fn connection(mut socket: UnixStream, sender: mpsc::Sender<Request>) -> Result<()> {
     let key = uid();
@@ -122,7 +123,7 @@ impl Agent {
     }
 
     fn status(&self) -> Value {
-        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(&self.folder.store),"diskVersion":8,
+        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(&self.folder.store),"diskVersion":9,
                "live":self.folder.store.branch_status().ok(),
                "switchPending":self.folder.switch_pending().unwrap_or(true),
                "disk":if self.alert.is_some(){"attention"}else if self.disk_pending.is_some(){"writing"}else{"saved"},
@@ -654,7 +655,32 @@ impl Agent {
             _ => bail!("Unknown operation {op}"),
         }
     }
-    async fn handle(&mut self, req: Request) {
+    // Runs on the sole folder writer. The history worker may have run for
+    // several seconds. Include unsampled external saves, compare both live
+    // tips and only then journal the worker's ordinary tracked suggestion.
+    fn publish_passage(&mut self, plan: Value) -> Result<Value> {
+        use crate::comparison::STALE;
+        ensure!(
+            plan["parent"] == self.folder.store.branch_id() && !self.folder.switch_pending()?,
+            STALE
+        );
+        self.scan()?;
+        let child = plan["from"].as_str().context(STALE)?;
+        ensure!(
+            plan["username"] == json!(self.sharing.username())
+                && plan["rules"] == self.folder.rules()
+                && plan["heads"] == json!(self.folder.doc.version())
+                && plan["lastEdit"] == self.folder.store.last_edit(child)?,
+            STALE
+        );
+        let bytes = decode(plan["data"].as_str().context(STALE)?)?;
+        ensure!(self.folder.receive(CHANGE, &bytes, None)?, STALE);
+        self.publish(&bytes, None);
+        self.notify();
+        Ok(json!({"thread":plan["thread"],"id":plan["id"]}))
+    }
+
+    async fn handle(&mut self, req: Request, inbox: &mpsc::Sender<Request>) {
         self.last_activity = Instant::now();
         match req {
             Request::Attach(id, tx) => {
@@ -666,7 +692,19 @@ impl Agent {
             Request::Detach(id) => {
                 self.clients.remove(&id);
             }
-            Request::Line(id, v) => {
+            Request::Proposal(id, mut reply, plan) => {
+                if !self.clients.contains_key(&id) {
+                    return;
+                }
+                let result = plan.and_then(|plan| self.publish_passage(plan));
+                reply["ok"] = json!(result.is_ok());
+                match result {
+                    Ok(data) => reply["result"] = data,
+                    Err(e) => reply["error"] = json!(format!("{e:#}")),
+                }
+                send(&mut self.clients, &id, reply);
+            }
+            Request::Line(id, mut v) => {
                 // Legacy integrations only know the original draft. A delayed
                 // edit, restore or cursor must never follow a branch switch.
                 if !matches!(
@@ -691,10 +729,31 @@ impl Agent {
                     );
                     return;
                 }
+                if v["op"] == "suggestBranch" {
+                    v["username"] = json!(self.sharing.username());
+                    let sender = inbox.clone();
+                    let client = id.clone();
+                    let mut reply = json!({"type":"reply","op":v["op"],"rid":v["rid"]});
+                    let header = reply.clone();
+                    if let Err(e) = self.history.submit(
+                        &self.folder,
+                        self.sharing.config.is_some(),
+                        &v,
+                        move |result| {
+                            let _ = sender.blocking_send(Request::Proposal(client, header, result));
+                        },
+                    ) {
+                        reply["ok"] = json!(false);
+                        reply["error"] = json!(format!("{e:#}"));
+                        send(&mut self.clients, &id, reply);
+                    }
+                    return;
+                }
                 if matches!(
                     v["op"].as_str(),
                     Some(
-                        "history"
+                        "compareBranch"
+                            | "history"
                             | "revision"
                             | "blame"
                             | "timeline"
@@ -810,7 +869,7 @@ pub async fn run(paths: Paths, stay: bool) -> Result<()> {
                 let (socket,_)=accepted?;
                 tokio::spawn(connection(socket,msg_tx.clone()));
             }
-            Some(req)=inbox.recv()=>agent.handle(req).await,
+            Some(req)=inbox.recv()=>agent.handle(req,&msg_tx).await,
             Some(event)=events.recv()=>agent.event(event),
             Some(_)=dirty.recv()=>agent.mark_dirty(),
             _=tick.tick()=>{

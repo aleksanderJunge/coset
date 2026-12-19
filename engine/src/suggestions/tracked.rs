@@ -221,11 +221,27 @@ impl Replica {
     }
 
     pub(crate) fn track_files(&mut self, files: &[(&str, ObjId, &Value)]) -> Result<Value> {
+        self.write_tracks(files, None)
+    }
+
+    pub(super) fn write_tracks(
+        &mut self,
+        files: &[(&str, ObjId, &Value)],
+        passage: Option<&str>,
+    ) -> Result<Value> {
         // Check every original, author and thread version before opening a
         // transaction. The thread IDs in the response follow request order.
         let mut writes = Vec::new();
         for (id, file, request) in files {
-            for w in self.prepare_drafts(id, file, request)? {
+            for mut w in self.prepare_drafts(id, file, request)? {
+                // Only the internal single-passage path may choose a repeatable key.
+                if let Some(key) = passage {
+                    ensure!(
+                        writes.is_empty() && w.old.is_none() && self.doc.get(file, key)?.is_none(),
+                        "This passage has already been suggested."
+                    );
+                    w.key = key.to_owned();
+                }
                 writes.push((file, w));
             }
         }

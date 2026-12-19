@@ -9,6 +9,32 @@ enum QA {
         print(text)
         fflush(stdout)
     }
+    /// PDFKit renders in asynchronous tiles that AppKit's cacheDisplay
+    /// omits. Draw the actual visible PDF bytes at their measured viewport
+    /// rectangles for this window-local capture, without screen access.
+    private final class CapturePage: NSView {
+        let tile: PageViewport.Tile
+        init(_ tile: PageViewport.Tile) {
+            self.tile = tile
+            super.init(frame: tile.rect)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override func draw(_ rect: NSRect) {
+            NSGraphicsContext.current?.cgContext.draw(tile.image, in: bounds)
+        }
+    }
+    @MainActor static func captureReading(_ p: Project, _ name: String) throws {
+        guard let window = p.window, let pdf = p.preview, let stack = pdf.superview as? PaperStack,
+            let bytes = pdf.displayed,
+            let viewport = PageViewport(stack, ready: 1...Int.max),
+            let tiles = viewport.draw(bytes), !tiles.isEmpty
+        else { throw CosetError("No PDF to capture") }
+        let pages = tiles.map(CapturePage.init)
+        for page in pages { stack.addSubview(page) }
+        defer { pages.forEach { $0.removeFromSuperview() } }
+        capture(window, name)
+    }
+
     static func capture(_ w: NSWindow, _ name: String) {
         if let view = w.contentView { capture(view, in: view.bounds, name) }
     }
@@ -144,7 +170,9 @@ extension QA {
             try FileManager.default.copyItem(at: file, to: path.appendingPathComponent(file.lastPathComponent))
         }
         alice.saveNow()
-        try await wait("full sample") { alice.files.count == 5 && alice.pageCount == 2 }
+        // The bibliography spills onto a third page with some MacTeX releases.
+        try await wait("full sample") { alice.files.count == 5 && (2...3).contains(alice.pageCount)
+            && alice.preview?.document?.page(at: 1)?.string?.contains("index of a subgroup") == true }
         try await checkRecoveryUploads(library, project: alice)
         if ProcessInfo.processInfo.environment["COSET_TEST_ACCOUNT_ONLY"] == "1" { return }
         library.refresh()
@@ -161,11 +189,12 @@ extension QA {
         try await runSuite(alice, access: access)
     }
     @MainActor static func runSuite(_ alice: Project, access: FolderAccess) async throws {
-        try await wait("initial PDF") { alice.pageCount == 2 && alice.result?.pdf != nil && alice.editor != nil }
+        try await wait("initial PDF") { (2...3).contains(alice.pageCount) && alice.result?.pdf != nil && alice.editor != nil }
         guard let writer = alice.editor, let original = alice.window else { throw CosetError("Missing Mac view") }
         output("Primary PDF ready \(alice.result!.duration) ms")
         logPosition(alice, "First render")
         try require(alice.files.count == 5, "Project should include the graphic and bibliography")
+        let samplePages = alice.pageCount
         let head = writer.string
         let phrase = (head as NSString).range(of: "a positive integer")
         let native = FileManager.default.isExecutableFile(
@@ -184,7 +213,7 @@ extension QA {
             let frame = paper.surface.lastFrame.flatMap { PDFDocument(data: $0.pdf) }
             try require(
                 frame?.page(at: 0)?.string?.contains("a natural number") == true
-                    && !paper.surface.lastTiles.isEmpty && alice.pageCount == 2
+                    && !paper.surface.lastTiles.isEmpty && alice.pageCount == samplePages
                     && paper.surface.documentAtPresentation == priorPDF,
                 "A temporary page was stale or became the full document")
             output("PASS  Live page rendered separately in \(alice.pageMilliseconds ?? -1) ms")
@@ -231,7 +260,7 @@ extension QA {
             throw CosetError("Guest window did not open")
         }
         try await wait("second PDF and presence", timeout: 15) {
-            bob.editor != nil && bob.pageCount == 2 && bob.synced && !bob.peers.isEmpty && alice.peers.count == 1
+            bob.editor != nil && bob.pageCount == samplePages && bob.synced && !bob.peers.isEmpty && alice.peers.count == 1
         }
         guard let guestEditor = bob.editor else { throw CosetError("No second editor") }
         try await wait("live selection") { guestEditor.remoteSelections.first?.1 == loc }
@@ -239,6 +268,12 @@ extension QA {
             bob.peers.first?.name == "noether" && alice.peers.first?.name == "hilbert", "Mismatched cursor accounts"
         )
         output("PASS  Two native windows with registered names and a live selection")
+        if ProcessInfo.processInfo.environment["COSET_TEST_COMPARISON"] == "1" {
+            bob.createBranch("proof")
+            try await wait("new proof draft") { bob.liveName == "proof" && bob.synced && !bob.switchingBranch }
+            try await checkBranchSuggestions(alice, bob, writer, guestEditor)
+            return
+        }
         if ProcessInfo.processInfo.environment["COSET_TEST_REFERENCES"] == "1" {
             try await checkReferences(alice, bob, writer, guestEditor)
             return
@@ -326,7 +361,7 @@ extension QA {
         try await wait("new file") { alice.byPath("sections/scratch.tex") != nil }
         try bob.remove(bob.activeID)
         try await wait("delete") { alice.byPath("sections/scratch.tex") == nil }
-        try await wait("settled PDF") { alice.pageCount == 2 && alice.result?.pdf != nil && !alice.building }
+        try await wait("settled PDF") { (2...3).contains(alice.pageCount) && alice.result?.pdf != nil && !alice.building }
         logPosition(alice, "Final")
         output("PASS  New source, deletion, and project navigation")
         try alice.makeFile("notes/testing.txt", text: "A few words 🌿")
@@ -645,7 +680,7 @@ extension QA {
             (try? String(contentsOf: url, encoding: .utf8)) == original && alice.synced
         }
         try final.write(to: url, atomically: true, encoding: .utf8)
-        try await wait("outside replacement in both PDFs") {
+        try await wait("outside replacement in both PDFs", timeout: 25) {
             writer.string == final && guest.string == final && shows(alice, "Violet") && shows(bob, "Violet")
         }
         viewA.cancel()
@@ -881,16 +916,17 @@ extension QA {
         // gracefully before it can replay the Swift outbox. The fixture uses
         // only the loopback relay and its own temporary application support.
         var previousPID: Int?
-        if let legacy = ProcessInfo.processInfo.environment["COSET_TEST_OLD_HELPER"] {
+        let helper = ProcessInfo.processInfo.environment["COSET_TEST_082_HELPER"]
+        if let legacy = helper ?? ProcessInfo.processInfo.environment["COSET_TEST_OLD_HELPER"] {
             let proc = Process()
             let outputPipe = Pipe()
             proc.executableURL = URL(fileURLWithPath: legacy)
             proc.arguments = ["status", closed.root.path]
             proc.standardOutput = outputPipe
             try proc.run()
-            try await wait("0.4 agent is ready") { !proc.isRunning }
+            try await wait("earlier agent is ready") { !proc.isRunning }
             let previous = try parseJSON(outputPipe.fileHandleForReading.readDataToEndOfFile())
-            try require(proc.terminationStatus == 0 && previous.int("diskVersion") == 2, "Expected 0.4 service")
+            try require(proc.terminationStatus == 0 && previous.int("diskVersion") == (helper == nil ? 2 : 8), "Unexpected earlier service")
             previousPID = previous.int("pid")
         }
         for pass in 1...2 {
@@ -906,10 +942,10 @@ extension QA {
                     && (try? String(contentsOf: peerPaper, encoding: .utf8)) == expected
             }
             try require(reopened.issue.isEmpty && reopened.syncError.isEmpty, "Unexpected issue during recovery")
-            try require(reopened.status.int("diskVersion") == 8, "The new agent did not take over")
+            try require(reopened.status.int("diskVersion") == 9, "The new agent did not take over")
             if pass == 1, let previousPID {
                 try require(reopened.status.int("pid") != previousPID, "Still using the old folder service")
-                output("PASS  New Mac editor replaced an active 0.4 agent and replayed its queued edits")
+                output("PASS  New Mac editor replaced an earlier agent and replayed its queued edits")
             }
             await withCheckedContinuation { c in reopened.close { c.resume() } }
             if pass == 1 {
@@ -1752,15 +1788,28 @@ extension QA {
             let frame = window.frame
             let sidebar = bob.sidebar
             bob.sidebar = true
+            // macOS may restore a previous QA window at its minimum size.
+            // Exercise an actual width change before checking the rewrapped range.
             let minimum = NSSize(width: 930, height: 575)
+            window.setFrame(NSRect(origin: frame.origin, size: NSSize(width: 1180, height: 720)), display: true)
+            try await wait("wide review layout") { guest.bounds.width > 430 && guest.visibleRect.height > 160 }
             let beforeSelection = guest.selectedRange()
             output(
-                "INFO  Editor minimum \(window.minSize), content minimum \(window.contentMinSize), before resize \(frame.size)"
+                "INFO  Editor minimum \(window.minSize), content minimum \(window.contentMinSize), before resize \(window.frame.size)"
             )
             window.setFrame(NSRect(origin: frame.origin, size: minimum), display: true)
-            try await Task.sleep(nanoseconds: 350_000_000)
+            try await wait("compact review layout") { guest.bounds.width > 0 && guest.bounds.width < 430 }
             bob.preview?.goToFirstPage(nil)
-            try await Task.sleep(nanoseconds: 220_000_000)
+            // A remote typeset may still be staging while the window is resized.
+            try await wait("proposed title in the visible compact PDF", timeout: 25) {
+                bob.preview?.document?.page(at: 0)?.string?.contains(newTitle) == true
+            }
+            try await wait("wrapped review after the strikeout is laid out") {
+                guard let marker = guest.reviewDrawing.deletionRect(row.id), let range = bob.displayedRange(row),
+                    let start = guest.position(range.location), let end = guest.position(NSMaxRange(range))
+                else { return false }
+                return guest.visibleRect.contains(marker.union(start).union(end))
+            }
             guard let marker = guest.reviewDrawing.deletionRect(row.id), let visible = bob.displayedRange(row),
                 let start = guest.position(visible.location), let end = guest.position(NSMaxRange(visible))
             else {
@@ -2431,6 +2480,9 @@ extension QA {
         }
         try require(alice.issue.isEmpty && bob.issue.isEmpty, "Branch issue \(alice.issue) \(bob.issue)")
         output("PASS  Mac live branches, Git overlays, separate undo, PDFs and cursors, and a guest without Git")
+        bob.switchBranch(to: draftID)
+        try await wait("proof ready for review") { bob.liveID == draftID && bob.synced && !bob.switchingBranch }
+        try await checkBranchSuggestions(alice, bob, writer, guest)
     }
 
     @MainActor static func checkCheckout(
@@ -3106,5 +3158,192 @@ extension QA {
                 "Scale typing altered approved data")
         }
         output("PASS  Long-paper suggestions converged, approved source unchanged with 250 open changes")
+    }
+}
+
+extension QA {
+    @MainActor static func checkBranchSuggestions(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView
+    ) async throws {
+        let path = "sections/counting.tex"
+        guard let window = alice.window, let id = alice.byPath(path)?.id, let original = alice.sources[id],
+            let start = original.range(of: "\\begin{proof}\n")?.upperBound,
+            let end = original.range(of: "\n\\end{proof}")?.lowerBound, start < end else {
+            throw CosetError("The example proof is missing")
+        }
+        let frame = window.frame
+        window.setFrame(NSRect(origin: frame.origin, size: NSSize(width: 1180, height: 720)), display: true)
+        defer { window.setFrame(frame, display: true) }
+        let proof = String(original[start..<end])
+        let shorter = """
+        Left translation gives a bijection
+        \\[ H \\longrightarrow aH, \\qquad h \\longmapsto ah. \\]
+        The cosets partition $G$, so counting gives the formula.
+        """
+        let exercise = "Prove that $aH$"
+        let branch = bob.liveID
+        let disk = alice.root.appendingPathComponent(path)
+        func saved(_ text: String) -> Bool { (try? String(contentsOf: disk, encoding: .utf8)) == text }
+        func change(_ view: SourceView, _ old: String, _ new: String) throws {
+            let range = (view.string as NSString).range(of: old)
+            try require(range.location != NSNotFound, "Missing passage \(old)")
+            view.replace(range, with: new)
+        }
+        func show(_ snapshot: String? = nil) async throws -> BranchComparison {
+            alice.showLiveBranches()
+            try await wait("branch picker") { window.attachedSheet != nil && alice.unsent == 0 }
+            guard let child = alice.liveBranches.first(where: { $0.id == branch }) else {
+                throw CosetError("Missing child")
+            }
+            if let snapshot {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                if let sheet = window.attachedSheet { capture(sheet, snapshot) }
+            }
+            alice.compareBranch(child)
+            guard let review = alice.branchComparison else { throw CosetError("Comparison did not open") }
+            try await wait("read fork") { !review.loading }
+            try require(review.problem.isEmpty, review.problem)
+            guard let rows = review.files.first(where: { $0.id == id })?.passages, rows.count == 2 else {
+                throw CosetError("Expected the proof and exercise separately in \(review.files.map(\.path))")
+            }
+            review.choose(rows[0])
+            return review
+        }
+        func shot(_ name: String) async throws {
+            try await Task.sleep(nanoseconds: 450_000_000)
+            guard let sheet = window.attachedSheet else { throw CosetError("Lost comparison sheet") }
+            try require(sheet.frame.width <= 1180 && sheet.frame.height <= 704, "Review does not fit a laptop")
+            capture(sheet, name)
+        }
+        alice.setSuggesting(false)
+        bob.setSuggesting(false)
+        alice.setReviewView(.original)
+        bob.setReviewView(.suggestions)
+        alice.closeReview()
+        bob.closeReview()
+        bob.select(id)
+        try change(guest, proof, shorter)
+        try change(guest, exercise, "Determine whether $aH$")
+        alice.select(id)
+        let intro = "We begin by counting translates.\nEach element belongs to one coset.\n% 🌿 e\u{301}\n"
+        try change(writer, "The number of distinct", intro + "The number of distinct")
+        let main = writer.string
+        alice.select(alice.masterID)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(writer)
+        let caret = (writer.string as NSString).range(of: "Cosets of a subgroup")
+        writer.setSelectedRange(caret)
+        writer.restore(CGPoint(x: 0, y: 100))
+        try await wait("approved introduction and proof", timeout: 20) {
+            alice.synced && bob.synced && saved(main) && !alice.building && alice.result?.pdf != nil
+                && alice.liveBranches.contains(where: { $0.id == branch })
+        }
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let paper = alice.preview?.reading
+        let y = writer.visibleRect.minY
+        let approvedPDF = alice.lastPDF
+        let first = try await show("ComparePicker")
+        try require(first.selection?.conflict == false && first.selection?.heading.contains("Lagrange") == true,
+                    "Missing clean proof context \(first.selection?.heading ?? "")")
+        try await shot("CompareClean")
+        first.display(.result)
+        let proposed = main.replacingOccurrences(of: proof, with: shorter)
+        try await wait("only the proof in the result") { first.result == proposed }
+        try await shot("CompareResult")
+        first.cancel()
+        try await wait("back at the editor") { window.attachedSheet == nil }
+        try require(alice.activeID == alice.masterID && writer.selectedRange() == caret
+            && abs(writer.visibleRect.minY-y) < 2 && alice.preview?.reading == paper && alice.lastPDF == approvedPDF
+            && alice.liveID.isEmpty && bob.liveID == branch && saved(main), "Looking moved the writer or changed the paper")
+
+        let review = try await show()
+        review.display(.result)
+        try await wait("selected proof result") { review.result == proposed }
+        bob.switchBranch(to: "")
+        try await wait("second writer on main") { bob.liveID.isEmpty && !bob.switchingBranch && bob.synced }
+        bob.select(id)
+        let prefix = "% An intervening paragraph 🌿\n"
+        guest.replace(NSRange(location: 0, length: 0), with: prefix)
+        try await wait("a shift above the proof") { alice.sources[id] == prefix + main && alice.synced }
+        try require(review.result == proposed && writer.selectedRange() == caret, "Incoming text reset the comparison")
+        review.submit()
+        review.submit()
+        try await wait("one normal thread") { !review.submitting }
+        guard let row = alice.currentSuggestion else { throw CosetError("Missing review \(review.problem)") }
+        try await wait("proposed proof in the editor above its discussion") {
+            guard window.attachedSheet == nil, writer.visibleRect.height < 380,
+                let range = alice.displayedRange(row), let start = writer.position(range.location),
+                let deletion = writer.reviewDrawing.deletionRect(row.id) else { return false }
+            return writer.visibleRect.contains(start) && writer.visibleRect.intersects(deletion)
+        }
+        let question = "Can we spell out the inverse map here?"
+        try alice.reviewSuggestion(row, .reply, comment: question)
+        try await wait("normal proposal and question", timeout: 20) {
+            alice.openSuggestionsCount == 1 && bob.openSuggestionsCount == 1 && row.tracked
+                && bob.suggestions.first(where: { $0.id == row.id })?.replies.last?.text == question
+                && guest.string == prefix + proposed && saved(prefix + main)
+                && alice.preview?.document?.string?.contains("Left translation") == true
+        }
+        try require(alice.activeID == id && alice.sources[id] == prefix + main, "Proposal wrote approved bytes")
+        // Read the proposed proof beside its ordinary discussion.
+        guard let preview = alice.preview,
+            let statement = preview.document?.findString("Left translation", withOptions: []).first
+        else { throw CosetError("No proposed proof in the live PDF") }
+        preview.go(to: statement)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        try captureReading(alice, "BranchSuggestion")
+        alice.setReviewView(.original)
+        try await wait("approved PDF with pending suggestion", timeout: 18) {
+            alice.preview?.document?.string?.contains("Left translation") == false
+                && writer.string == prefix + main
+        }
+        alice.setReviewView(.suggestions)
+        bob.switchBranch(to: branch)
+        try await wait("keep working on proof") { bob.liveID == branch && !bob.switchingBranch && bob.synced }
+        bob.select(id)
+        try change(guest, "Left translation", "Multiplication on the left")
+        try await wait("later child edits") { bob.synced && bob.unsent == 0 && alice.synced }
+        try require(writer.string == prefix + proposed, "A later edit changed the pending suggestion")
+        bob.switchBranch(to: "")
+        try await wait("reviewers together") { bob.liveID.isEmpty && !bob.switchingBranch && bob.synced }
+        bob.select(id)
+        try alice.reviewSuggestion(row, .accept)
+        try await wait("proof accepted once") { saved(prefix + proposed) && bob.sources[id] == prefix + proposed }
+        let later = "% Independent work\n"
+        guest.replace(NSRange(location: 0, length: 0), with: later)
+        try await wait("coauthor after approval") { writer.string == later + prefix + proposed }
+        writer.history.undo()
+        let restored = later + prefix + main
+        try await wait("one approved undo") { writer.string == restored && guest.string == restored && saved(restored) }
+        alice.returnToWriting()
+        try await wait("back to writing") { alice.activeID == alice.masterID && writer.selectedRange() == caret
+            && alice.reviewView == .original && alice.suggestionPanel == nil }
+        let conflict = try await show()
+        try change(guest, proof, "Each left coset has the same size as $H$.\nThe result follows by counting.")
+        try await wait("the other writer changed this passage") { alice.sources[id] == guest.string && alice.synced }
+        conflict.submit()
+        try await wait("refuse stale selection") { !conflict.submitting && !conflict.problem.isEmpty }
+        try require(alice.openSuggestionsCount == 0, "Stale selection was published")
+        conflict.refresh()
+        try await wait("explicit overlap") { !conflict.loading && conflict.selection?.conflict == true }
+        try await shot("CompareConflict")
+        conflict.display(.base)
+        try await shot("CompareOriginal")
+        conflict.submit()
+        try require(!conflict.submitting, "Uninspected conflict could be proposed")
+        conflict.display(.result)
+        try await wait("inspect conflict") { conflict.result?.contains("Multiplication on the left") == true }
+        let kept = guest.string
+        conflict.submit()
+        try await wait("explicit conflict suggestion") { !conflict.submitting }
+        guard let other = alice.currentSuggestion else { throw CosetError("Missing conflict suggestion \(conflict.problem)") }
+        try alice.reviewSuggestion(other, .close)
+        try await wait("rejection keeps main intact") { alice.openSuggestionsCount == 0 && writer.string == kept
+            && bob.sources[id] == kept && saved(kept) && bob.synced }
+        alice.returnToWriting()
+        alice.setReviewView(.suggestions)
+        alice.select(alice.masterID)
+        bob.select(bob.masterID)
+        output("PASS  Private branch comparison, shifted proof, one discussion, approved undo and explicit conflict review")
     }
 }

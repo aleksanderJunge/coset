@@ -205,7 +205,7 @@ final class ServiceClient {
             // Sparkle replaces the bundle while an older background agent may
             // still own this socket. Let it checkpoint and exit before the
             // new app replays any unsent edits. Try at most once per window.
-            if retiringGeneration == nil, message.obj("status").int("diskVersion") < 8 {
+            if retiringGeneration == nil, message.obj("status").int("diskVersion") < 9 {
                 retiringGeneration = token
                 send(["op": "stop"])
                 connected = false
