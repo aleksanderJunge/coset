@@ -111,6 +111,10 @@ The [reference index](../mac/Coset/ReferenceIndex.swift) follows literal include
 
 Original reads the approved source. Suggestions and Proposed index the visible text and compare it with the approved edition. A definition available only through a proposal is marked accordingly. Inserting a reference to it requires Suggesting. For an unlabelled target, the [linked edit](../mac/Coset/ReferenceEditing.swift) plans the definition and its use against the same edition. The local replica validates both file edits before committing them. Undo belongs to the originating file. Renaming a matched environment changes only its two names, leaving the body editable by other writers.
 
+[List continuation](../mac/Coset/LaTeXList.swift) uses the visible source and the scanner’s list membership. A plan goes through the normal editor transaction, including tracked changes and undo. [File arguments](../mac/Coset/ParameterChoice.swift) use project manifest paths relative to the build directory. No completion enumerates directories on the Mac. New labels reserve literal keys from both editions.
+
+The [reference report](../mac/Coset/ReferenceReport.swift) groups complete literal uses by namespace and exact key bytes. It runs in the background when the References pane is open. A jump checks both the report version and destination text. On acceptance of a proposed reference, Coset compares the effect of just that edit with the proposed edition and warns about definitions still pending elsewhere. The review decision still passes the original version and anchor checks.
+
 The [command catalogue](../mac/Coset/CommandCatalog.swift) combines LaTeX defaults, project declarations and installed package sources. Package lookup uses MacTeX’s local filename databases and follows literal dependencies within bounded file and byte counts. A successful regular build can refine that list from recorded input names. The editor never opens arbitrary paths from the recorder or launches TeX for completion. Dynamic macros and complex package conditions remain approximate. The index, argument positions and navigation history stay on this Mac.
 
 ## Inline review in 0.7

@@ -512,7 +512,16 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !applying, let project, project.activeID == fileID else { return }
         hovered = nil
-        project.references.moved(to: selectedRange())
+        // TextKit moves the caret *before* it announces a local edit.
+        // Keep the existing list on screen until typed(in:at:) refreshes
+        // or dismisses it. Explicit movement still closes it immediately.
+        let selection = selectedRange()
+        let typing =
+            announcedEdit.map { range, text in
+                selection.length == 0 && selection.location == range.location + text.utf16.count
+                    && textStorage?.length == modelText.utf16.count - range.length + text.utf16.count
+            } ?? false
+        if !typing { project.references.moved(to: selection) }
         if vim.enabled { vim.selectionChanged() }
         project.cursorChanged(selectedRange())
         needsDisplay = true
@@ -614,6 +623,10 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         if event.keyCode == 53 { clearFields() }
         if vim.handle(event) { return }
         if !vim.enabled, project?.references.handle(event) == true { return }
+        if !vim.enabled, !hasMarkedText(), Self.plainReturn(event) {
+            insertSourceLine(plain: true)
+            return
+        }
         if !vim.enabled && handleField(event) { return }
         super.keyDown(with: event)
     }
@@ -650,6 +663,9 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             menu.insertItem(close, at: 0)
         }
         let offset = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+        if offset != NSNotFound, let uses = project.references.menuUses(at: offset) {
+            menu.insertItem(uses, at: 0)
+        }
         if offset != NSNotFound, let jump = project.references.menuDefinition(at: offset) {
             menu.insertItem(jump, at: 0)
         }
@@ -668,7 +684,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     @objc private func rejectInline(_ item: NSMenuItem) { reviewAction(item, .close) }
     private func reviewAction(_ item: NSMenuItem, _ action: Project.ReviewAction) {
         guard let row = item.representedObject as? Suggestion else { return }
-        do { try project?.reviewSuggestion(row, action) } catch { project?.notify(error.localizedDescription) }
+        do { try project?.reviewWithReferences(row, action) } catch { project?.notify(error.localizedDescription) }
     }
     @objc private func startComment() { project?.composeComment() }
     override func resignFirstResponder() -> Bool {
@@ -679,18 +695,48 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         return super.resignFirstResponder()
     }
     private var indentUnit: String { vim.enabled ? vim.options.indent : "  " }
-    override func insertNewline(_ sender: Any?) {
+    static func plainReturn(_ event: NSEvent) -> Bool {
+        (event.keyCode == 36 || event.keyCode == 76)
+            && event.modifierFlags.intersection([.command, .option, .control, .shift]) == .shift
+    }
+    override func insertNewline(_ sender: Any?) { insertSourceLine(plain: false) }
+    func insertSourceLine(plain: Bool) {
         guard isEditable else { return }
+        project?.references.dismiss()
         let text = string as NSString
         let sel = selectedRange()
+        let separator = VimText(text: text, starts: starts).newline
+        let autoIndent = !vim.enabled || vim.options.autoIndent
+        if !plain, !hasMarkedText(), sel.length == 0, let project, project.continueLists,
+            project.active?.isTeX == true, project.activeID == fileID, !vim.enabled || vim.mode == .insert,
+            let next = LaTeXList.insertion(
+                in: modelText, at: sel.location, indent: autoIndent ? indentUnit : "", newline: separator,
+                cached: project.references.index?.documents[fileID])
+        {
+            guard applyEdits([next.edit], cursor: next.caret) else { return }
+            if next.edit.range.length == 0 && next.edit.text.isEmpty {
+                // Return after a description term can simply step past
+                // the existing "] ". No edit or undo event is needed.
+                clearFields()
+                setSelectedRange(NSRange(location: next.caret, length: 0))
+                scrollRangeToVisible(selectedRange())
+                return
+            }
+            if !next.fields.isEmpty { completionFields.append(CompletionFields(next.fields)) }
+            if vim.enabled {
+                vim.didEdit(range: next.edit.range, replacement: next.edit.text)
+                vim.selectionChanged()
+            }
+            project.flushDeferred()
+            return
+        }
         let start = text.lineRange(for: sel).location
         let prior = text.substring(with: NSRange(location: start, length: sel.location - start))
         var space = String(prior.prefix(while: { $0 == " " || $0 == "\t" }))
         if prior.trimmingCharacters(in: .whitespaces).hasPrefix("\\begin{") && !prior.contains("{document}") {
             space += indentUnit
         }
-        if vim.enabled && !vim.options.autoIndent { space = "" }
-        let separator = vim.enabled ? VimText(text: text, starts: starts).newline : "\n"
+        if !autoIndent { space = "" }
         replace(sel, with: separator + space)
     }
     override func insertTab(_ sender: Any?) { replace(selectedRange(), with: indentUnit) }

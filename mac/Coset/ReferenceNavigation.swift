@@ -1,8 +1,9 @@
 import AppKit
+import Combine
 
 /// One navigator per open paper. Only immutable source values and the
 /// per-file scanner cache cross onto the serial queue.
-final class ReferenceNavigation {
+final class ReferenceNavigation: ObservableObject {
     private weak var project: Project?
     private let queue = DispatchQueue(label: "studio.coset.references", qos: .userInitiated)
     private var cache = ReferenceIndex.Cache()
@@ -20,7 +21,7 @@ final class ReferenceNavigation {
         let origin: CGPoint
     }
     private var jumps: [Jump] = []
-    private enum Action { case typing, manual, definition }
+    private enum Action { case typing, manual, definition, uses }
     private struct Request: Equatable {
         let file: String
         let action: Action
@@ -32,7 +33,11 @@ final class ReferenceNavigation {
     private var argument: ReferenceArgument?
     private var commandSlot: CommandSlot?
     private(set) var commandMatches = [CommandChoice]()
-    private var rowCount: Int { commandSlot == nil ? matches.count : commandMatches.count }
+    private(set) var parameterMatches = [ParameterChoice]()
+    private var rowCount: Int {
+        if commandSlot != nil { return commandMatches.count }
+        return argument?.isParameter == true ? parameterMatches.count : matches.count
+    }
     private struct Commands {
         var slot: CommandSlot
         let matches: [CommandChoice]
@@ -44,14 +49,22 @@ final class ReferenceNavigation {
             matches = slot.choices(index.catalog)
         }
     }
-    private var pendingTab = false
+    private var pendingAcceptance = false
     private(set) var matches: [ReferenceTarget] = []
     private(set) var selected: Int?
     private(set) var picker: ReferencePicker?
     var hasBack: Bool { !jumps.isEmpty }
+    @Published private(set) var report: ReferenceReport?
+    @Published private(set) var checking = false
+    @Published var focus: ReferenceKey?
+    private var reportWork: DispatchWorkItem?
+    private var reviewRequest = 0
 
     func reset() {
         dismiss()
+        reviewRequest += 1
+        hideReport()
+        focus = nil
         jumps.removeAll()
         generation += 1
         work?.cancel()
@@ -74,19 +87,24 @@ final class ReferenceNavigation {
         work?.cancel()
         work = nil
         index = nil
+        reportWork?.cancel()
+        reportWork = nil
+        if p.sidebar && p.pane == .references && !checking { checking = true }
         if let prior = request {
             if prior.file != p.activeID || p.switchingBranch || p.checkoutBlocked {
                 dismiss()
             } else if delay == 0, let editor = p.editor {
                 // A definition command can be targeting a right click rather
                 // than a caret. Never reinterpret that point after an edit.
-                if prior.action == .definition || argument == nil {
+                if prior.action == .definition || prior.action == .uses || argument == nil
+                    || argument?.isParameter == true
+                {
                     dismiss()
                 } else {
                     let range = editor.selectedRange()
                     request = Request(file: p.activeID, action: prior.action, at: range.location, selection: range)
                     refreshing = true
-                    pendingTab = false
+                    pendingAcceptance = false
                 }
             }
         }
@@ -127,16 +145,21 @@ final class ReferenceNavigation {
             master: master, files: p.files, sources: p.sources,
             proposals: p.reviewTexts, originalOnly: p.reviewView == .original)
         let revision = generation
-        let query = request?.action == .definition ? nil : request
+        let query = request?.action == .definition || request?.action == .uses ? nil : request
         let task = DispatchWorkItem { [weak self, cache] in
             let snapshot = cache.build(input, focus: query.map { ($0.file, $0.at) })
             // Typing can fan out over thousands of targets. Rank results on
             // the same worker, leaving just the visible rows for AppKit.
             var results: [ReferenceTarget]?
             var code: Commands?
+            var parameters: [ParameterChoice]?
             if let query, let doc = snapshot.documents[query.file] {
-                if let slot = doc.argument(at: query.at) {
-                    results = snapshot.matches(slot.query(at: query.at), command: slot.command)
+                if let slot = doc.completion(at: query.at) {
+                    if slot.isParameter {
+                        parameters = ParameterChoice.matches(slot, at: query.at, file: query.file, in: snapshot)
+                    } else {
+                        results = snapshot.matches(slot.query(at: query.at), command: slot.command)
+                    }
                 } else {
                     code = Commands(doc, request: query, index: snapshot)
                 }
@@ -147,8 +170,12 @@ final class ReferenceNavigation {
                 else { return }
                 self.work = nil
                 self.index = snapshot
-                self.respond(
-                    prepared: self.request == query ? results : nil, commands: self.request == query ? code : nil)
+                if self.request == query {
+                    self.respond(prepared: results, commands: code, parameters: parameters)
+                } else {
+                    self.respond()
+                }
+                self.updateReport()
             }
         }
         delayed = delay != 0
@@ -158,7 +185,7 @@ final class ReferenceNavigation {
 
     private func ask(_ request: Request) {
         self.request = request
-        pendingTab = false
+        pendingAcceptance = false
         refreshing = false
         if index != nil {
             respond()
@@ -175,11 +202,12 @@ final class ReferenceNavigation {
         selected = nil
         matches = []
         commandMatches = []
+        parameterMatches = []
         commandSlot = nil
         argument = nil
         request = nil
         refreshing = false
-        pendingTab = false
+        pendingAcceptance = false
     }
 
     func moved(to range: NSRange) {
@@ -190,7 +218,7 @@ final class ReferenceNavigation {
         guard let p = project, p.active?.isTeX == true, p.activeID == editor.fileID,
             editor.vim.allowsReferenceCompletion, editor.isEditable, !editor.hasMarkedText(),
             let text = editor.textStorage?.mutableString,
-            ReferenceArgument.possible(text, at: end)
+            ReferenceArgument.possible(text, at: end, parameters: p.automaticCommands)
                 || (p.automaticCommands && CommandSlot.parse(text, at: end, automatic: true) != nil)
         else {
             dismiss()
@@ -207,7 +235,7 @@ final class ReferenceNavigation {
             !editor.hasMarkedText(), range.length == 0, let text = editor.textStorage?.mutableString,
             ReferenceArgument.possible(text, at: range.location)
                 || CommandSlot.parse(text, at: range.location, automatic: false) != nil
-                || index?.documents[editor.fileID]?.argument(at: range.location) != nil
+                || index?.documents[editor.fileID]?.completion(at: range.location) != nil
         else { return false }
         ask(Request(file: editor.fileID, action: .manual, at: range.location, selection: range))
         return true
@@ -228,7 +256,8 @@ final class ReferenceNavigation {
         let range = editor.selectedRange()
         // Also let the writer inspect a candidate before inserting it.
         if offset == nil, let selected, let picker, picker.superview != nil,
-            let argument, index != nil, request?.selection == range,
+            let argument, !argument.isParameter, matches.indices.contains(selected),
+            index != nil, request?.selection == range,
             request?.action == .definition
                 || index?.definitions(argument.key, command: argument.command).isEmpty == true
         {
@@ -257,8 +286,22 @@ final class ReferenceNavigation {
         definition(at: offset)
     }
 
-    private func respond(prepared: [ReferenceTarget]? = nil, commands: Commands? = nil) {
+    private func respond(
+        prepared: [ReferenceTarget]? = nil, commands: Commands? = nil, parameters: [ParameterChoice]? = nil
+    ) {
         guard let request, let index else { return }
+        if request.action == .uses {
+            dismiss()
+            guard let editor = sourceEditor, request.file == editor.fileID,
+                request.selection == editor.selectedRange(), let project
+            else { return }
+            guard let key = index.symbol(in: editor.fileID, at: request.at) else {
+                project.notify("Place the cursor on a label, reference, citation or bibliography key.")
+                return
+            }
+            showReport(for: key)
+            return
+        }
         let opening = request.action == .definition
         guard let editor, request.file == editor.fileID, request.selection == editor.selectedRange(),
             let p = project
@@ -271,7 +314,9 @@ final class ReferenceNavigation {
             if request.action != .typing { p.notify("This file is outside the current master document.") }
             return
         }
-        guard let slot = doc.argument(at: request.at, forNavigation: opening) else {
+        let current = opening ? doc.argument(at: request.at, forNavigation: true) : doc.completion(at: request.at)
+        parameterMatches = []
+        guard let slot = current else {
             if !opening, !refreshing, editor.isEditable, editor.vim.allowsReferenceCompletion,
                 editor.window?.firstResponder === editor,
                 let options = commands ?? Commands(doc, request: request, index: index)
@@ -286,11 +331,7 @@ final class ReferenceNavigation {
                 commandSlot = adjusted(options.slot, editor: editor)
                 commandMatches = options.matches
                 selected = 0
-                present()
-                if pendingTab {
-                    pendingTab = false
-                    commit()
-                }
+                presentResults()
                 return
             }
             dismiss()
@@ -306,6 +347,26 @@ final class ReferenceNavigation {
         if commandSlot != nil { selected = nil }
         commandSlot = nil
         commandMatches = []
+        if slot.isParameter {
+            guard !refreshing, editor.isEditable, editor.vim.allowsReferenceCompletion,
+                editor.window?.firstResponder === editor, request.action == .manual || p.automaticCommands
+            else {
+                dismiss()
+                return
+            }
+            parameterMatches =
+                parameters ?? ParameterChoice.matches(slot, at: request.at, file: request.file, in: index)
+            guard !parameterMatches.isEmpty else {
+                dismiss()
+                return
+            }
+            argument = slot
+            matches = []
+            selected = 0
+            presentResults()
+            return
+        }
+        if argument?.isParameter == true { selected = nil }
         if refreshing, let prior = argument,
             prior.command != slot.command || !prior.key.sameSource(as: slot.key) || prior.end != slot.end
         {
@@ -349,11 +410,7 @@ final class ReferenceNavigation {
             return
         }
         selected = refreshed ? matches.firstIndex(where: { $0.id == keep }) : 0
-        present()
-        if pendingTab {
-            pendingTab = false
-            commit()
-        }
+        presentResults()
     }
 
     private func adjusted(_ slot: CommandSlot, editor: SourceView) -> CommandSlot {
@@ -369,6 +426,14 @@ final class ReferenceNavigation {
             }
         }
         return result
+    }
+
+    private func presentResults() {
+        present()
+        if pendingAcceptance {
+            pendingAcceptance = false
+            commit()
+        }
     }
 
     private func present() {
@@ -391,7 +456,7 @@ final class ReferenceNavigation {
             in: editor, at: request.at, anchor: commandSlot?.start ?? argument?.slot.location, targets: matches,
             selection: selected,
             navigating: request.action == .definition, suggesting: p.suggesting, slot: commandSlot,
-            commands: commandMatches)
+            commands: commandMatches, parameters: parameterMatches)
         {
             dismiss()
         }
@@ -410,8 +475,14 @@ final class ReferenceNavigation {
         case 53: dismiss()
         case 125: move(1)
         case 126: move(-1)
-        case 48:
-            if index != nil { commit() } else if !refreshing && request?.action == .typing { pendingTab = true }
+        case 36, 76, 48:
+            // Return, keypad Enter and Tab accept only a visible choice.
+            // A refresh after a remote edit must never pick a new row.
+            if index != nil {
+                commit()
+            } else if !refreshing && request?.action == .typing {
+                pendingAcceptance = true
+            }
         default: return false
         }
         return true
@@ -444,20 +515,37 @@ final class ReferenceNavigation {
             _ = editor.insertCompletion(commandSlot, choice: item)
             return
         }
-        guard let editor, let p = project, let index, let request, let argument,
-            let selected, matches.indices.contains(selected)
-        else { return }
-        let item = matches[selected]
+        guard let editor, let p = project, let index, let request, let argument, let selected else { return }
         let opening = request.action == .definition
         guard request.file == editor.fileID, editor.selectedRange() == request.selection,
             let doc = index.documents[request.file],
-            doc.argument(at: request.at, forNavigation: opening) == argument,
-            p.activeText.sameSource(as: doc.text), editor.matchesSource(doc.text),
-            valid(item)
+            (opening ? doc.argument(at: request.at, forNavigation: true) : doc.completion(at: request.at))
+                == argument,
+            p.activeText.sameSource(as: doc.text), editor.matchesSource(doc.text)
         else {
             dismiss()
             return
         }
+        if argument.isParameter {
+            guard !opening, p.canEdit, editor.isEditable, editor.vim.allowsReferenceCompletion,
+                editor.window?.firstResponder === editor, parameterMatches.indices.contains(selected),
+                index.files == p.files,
+                ParameterChoice.matches(argument, at: request.at, file: request.file, in: index)
+                    .contains(parameterMatches[selected])
+            else {
+                dismiss()
+                return
+            }
+            insert(
+                parameterMatches[selected].value, proposed: false, argument: argument, request: request,
+                editor: editor, project: p)
+            return
+        }
+        guard matches.indices.contains(selected), valid(matches[selected]) else {
+            dismiss()
+            return
+        }
+        let item = matches[selected]
         if opening {
             jump(to: item)
             return
@@ -485,7 +573,14 @@ final class ReferenceNavigation {
             p.sheet = .addLabel
             return
         }
-        let (edit, caret) = argument.completion(item.key)
+        insert(item.key, proposed: item.proposed, argument: argument, request: request, editor: editor, project: p)
+    }
+
+    private func insert(
+        _ key: String, proposed: Bool, argument: ReferenceArgument, request: Request,
+        editor: SourceView, project p: Project
+    ) {
+        let (edit, caret) = argument.completion(key)
         dismiss()
         guard editor.applyEdits([edit], cursor: caret) else { return }
         // Choosing an already complete key still moves past its brace.
@@ -493,7 +588,7 @@ final class ReferenceNavigation {
         editor.scrollRangeToVisible(editor.selectedRange())
         if editor.vim.enabled {
             editor.vim.completedReference(
-                argument, at: request.at, key: item.key, proposed: item.proposed, edit: edit)
+                argument, at: request.at, key: key, proposed: proposed, edit: edit)
         }
         p.flushDeferred()
     }
@@ -519,6 +614,10 @@ final class ReferenceNavigation {
             dismiss()
             return
         }
+        jump(to: item.file, range: item.label.range, from: editor, in: p)
+    }
+
+    private func jump(to file: String, range: NSRange, from editor: SourceView, in p: Project) {
         let here = editor.selectedRange()
         guard let mark = p.anchor(editor.fileID, here) else {
             dismiss()
@@ -530,15 +629,15 @@ final class ReferenceNavigation {
         if jumps.count > 40 { jumps.removeFirst() }
         dismiss()
         if editor.vim.enabled { editor.vim.leaveFocus() }
-        p.select(item.file)
-        editor.showRange(item.label.range, select: true)
+        p.select(file)
+        editor.showRange(range, select: true)
     }
 
     func back() {
         dismiss()
         guard let p = project, let editor = sourceEditor else { return }
         while let spot = jumps.popLast() {
-            guard p.file(spot.file)?.isTeX == true,
+            guard p.file(spot.file)?.isSource == true,
                 let range = p.resolve(spot.file, spot.mark),
                 NSMaxRange(range) <= (p.visibleSource(spot.file)?.utf16.count ?? 0)
             else { continue }
@@ -555,5 +654,169 @@ final class ReferenceNavigation {
             return
         }
         p.notify("No earlier reference location in this document.")
+    }
+}
+
+extension ReferenceNavigation {
+    func findUses(at offset: Int? = nil) {
+        guard let editor = sourceEditor else { return }
+        dismiss()
+        let range = editor.selectedRange()
+        ask(Request(file: editor.fileID, action: .uses, at: offset ?? range.location, selection: range))
+    }
+
+    func menuUses(at offset: Int) -> NSMenuItem? {
+        guard let editor = sourceEditor, index?.symbol(in: editor.fileID, at: offset) != nil else { return nil }
+        let item = NSMenuItem(title: "Find All References", action: #selector(contextUses(_:)), keyEquivalent: "")
+        item.target = self
+        item.tag = generation
+        item.representedObject = offset
+        return item
+    }
+    @objc private func contextUses(_ item: NSMenuItem) {
+        guard item.tag == generation, let offset = item.representedObject as? Int else {
+            project?.notify("The source changed. Choose the key again.")
+            return
+        }
+        findUses(at: offset)
+    }
+
+    func showReport(for key: ReferenceKey? = nil) {
+        guard let p = project else { return }
+        dismiss()
+        focus = key
+        p.choosePane(.references)
+        updateReport()
+    }
+
+    func hideReport() {
+        reportWork?.cancel()
+        reportWork = nil
+        report = nil
+        checking = false
+    }
+
+    func updateReport() {
+        guard let p = project, p.sidebar, p.pane == .references, !p.switchingBranch,
+            let index, reportWork == nil, report == nil || checking
+        else { return }
+        let revision = generation
+        let job = DispatchWorkItem { [weak self] in
+            let result = ReferenceReport(index)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == revision, let p = self.project,
+                    self.master == p.masterID, self.branch == p.liveID,
+                    p.sidebar && p.pane == .references
+                else { return }
+                self.reportWork = nil
+                self.report = result
+                self.checking = false
+            }
+        }
+        reportWork = job
+        checking = true
+        // Do not compete with completion while a writer is typing.
+        queue.asyncAfter(deadline: .now() + (report == nil ? 0 : 0.18), execute: job)
+    }
+
+    func visit(_ place: ReferenceReport.Location, in reportID: UUID) {
+        guard let p = project, !checking, report?.id == reportID, let index,
+            !p.switchingBranch, !p.checkoutBlocked, p.sheet == nil, p.file(place.file)?.path == place.path,
+            let text = index.documents[place.file]?.text ?? index.citations.documents[place.file]?.text,
+            NSMaxRange(place.range) <= text.utf16.count, p.visibleSource(place.file)?.sameSource(as: text) == true
+        else {
+            project?.notify("References changed. Choose the location again.")
+            return
+        }
+        if p.layout == .paper {
+            p.layout = .split
+            DispatchQueue.main.async { [weak self] in self?.visit(place, in: reportID) }
+            return
+        }
+        if let editor = sourceEditor {
+            jump(to: place.file, range: place.range, from: editor, in: p)
+        } else if p.active?.isSource != true {
+            p.select(place.file)
+            DispatchQueue.main.async { [weak p] in
+                guard let p, p.activeID == place.file, p.activeText.sameSource(as: text) else { return }
+                p.editor?.showRange(place.range, select: true)
+            }
+        }
+    }
+}
+
+extension Project {
+    /// Shared by the discussion and the source context menu. A warning can
+    /// never approve a dependency or skip the normal stale-suggestion guard.
+    func reviewWithReferences(_ row: Suggestion, _ action: ReviewAction, comment: String = "") throws {
+        guard action == .accept, activeID == row.anchor.file, active?.isTeX == true,
+            suggestions.contains(where: { $0.pending && !$0.isComment && $0.id != row.id })
+        else { return try reviewSuggestion(row, action, comment: comment) }
+        try prepareSuggestion(row.anchor.file)
+        guard let range = row.anchor.range(in: self) else {
+            throw CosetError("Check the original passage in the source before accepting.")
+        }
+        references.checkAcceptance(row, edit: SourceEdit(range, row.replacement))
+    }
+}
+
+extension ReferenceNavigation {
+    func checkAcceptance(_ row: Suggestion, edit: SourceEdit) {
+        guard let p = project, p.window?.attachedSheet == nil else { return }
+        reviewRequest += 1
+        let requestID = reviewRequest
+        let version = generation
+        let file = row.anchor.file
+        let input = ReferenceIndex.Input(
+            master: p.masterID, files: p.files, sources: p.sources, proposals: p.reviewTexts)
+        DispatchQueue.global(qos: .userInitiated)
+            .async { [weak self] in
+                let keys = ReferenceIndex.pendingDefinitions(input, file: file, edit: edit)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.reviewRequest == requestID, let p = self.project, let window = p.window
+                    else { return }
+                    func current() -> Bool {
+                        guard version == self.generation, p.activeID == file,
+                            !p.switchingBranch, !p.checkoutBlocked, p.sheet == nil
+                        else {
+                            p.notify("The paper changed. Review the suggestion again.")
+                            return false
+                        }
+                        return true
+                    }
+                    func accept() {
+                        guard current() else { return }
+                        do { try p.reviewSuggestion(row, .accept) } catch { p.notify(error.localizedDescription) }
+                    }
+                    guard current(), window.attachedSheet == nil else { return }
+                    guard let first = keys.first else {
+                        accept()
+                        return
+                    }
+                    let alert = NSAlert()
+                    alert.messageText =
+                        keys.count == 1
+                        ? "This reference depends on another suggestion"
+                        : "These references depend on other suggestions"
+                    let names = keys.prefix(4).map { $0.kind + " “" + String($0.name.prefix(80)) + "”" }
+                        .joined(separator: "\n")
+                    let more = keys.count > 4 ? "\nAnd \(keys.count - 4) more" : ""
+                    alert.informativeText =
+                        names + more
+                        + "\n\nAccepting this edit alone would leave the approved paper with unresolved references. You can review the definitions first."
+                    alert.addButton(withTitle: "Show in References")
+                    alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+                    alert.addButton(withTitle: "Accept This Edit Only")
+                    alert.beginSheetModal(for: window) { answer in
+                        guard self.reviewRequest == requestID else { return }
+                        if answer == .alertFirstButtonReturn, current() {
+                            if p.reviewView == .original { p.setReviewView(.suggestions) }
+                            self.showReport(for: first)
+                        } else if answer == .alertThirdButtonReturn {
+                            accept()
+                        }
+                    }
+                }
+            }
     }
 }

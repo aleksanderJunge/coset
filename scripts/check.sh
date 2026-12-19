@@ -31,11 +31,15 @@ swiftc "${common[@]}" mac/Coset/{SourceEdit,HistoryDiff}.swift tests/HistorySmok
 .build/HistorySmoke
 swiftc "${common[@]}" mac/Coset/{SourceEdit,ReviewText}.swift tests/ReviewSmoke.swift -o .build/ReviewSmoke
 .build/ReviewSmoke
-references=(mac/Coset/{SourceEdit,ReviewText,TeXPairs,EnvironmentEdit,TeXDeclarations,TeXReferences,BibTeX,CitationIndex,ReferenceIndex,TeXPackages,CommandCatalog,CommandCompletion}.swift)
-for test in ReferenceSmoke CitationSmoke EnvironmentSmoke PackageSmoke CommandSmoke; do
+references=(mac/Coset/{SourceEdit,ReviewText,TeXPairs,EnvironmentEdit,TeXDeclarations,TeXReferences,BibTeX,CitationIndex,ReferenceIndex,TeXPackages,CommandCatalog,CommandCompletion,LaTeXList,ParameterChoice,ReferenceReport}.swift)
+for test in ReferenceSmoke CitationSmoke EnvironmentSmoke PackageSmoke CommandSmoke WritingSmoke; do
     swiftc "${common[@]}" "${references[@]}" "tests/$test.swift" -o ".build/$test"
     ".build/$test"
 done
+if [[ "${COSET_REFERENCE_BENCH:-0}" == 1 ]]; then
+    swiftc "${common[@]}" "${references[@]}" -O -whole-module-optimization tests/ReferenceBench.swift -o .build/ReferenceBench
+    .build/ReferenceBench
+fi
 swiftc "${common[@]}" mac/Coset/Git.swift tests/GitSmoke.swift -o .build/GitSmoke
 .build/GitSmoke
 typeset=".build/Checks/Typeset/$(uname -m)"

@@ -185,6 +185,9 @@ struct SettingsSheet: View {
             Toggle("Update the matching \\end when I rename \\begin", isOn: $p.linkEnvironments)
                 .help("Keep the ending in sync when you edit a matched environment name in this file.")
                 .onChange(of: p.linkEnvironments) { _, v in p.defaults.set(v, forKey: "editor.linkEnvironments") }
+            Toggle("Continue LaTeX lists on Return", isOn: $p.continueLists)
+                .help("Add an item in itemize, enumerate or description. Shift–Return starts a plain line.")
+                .onChange(of: p.continueLists) { _, v in p.defaults.set(v, forKey: "editor.continueLists") }
             VimControls()
             Rule()
             Subheading("Typesetting")

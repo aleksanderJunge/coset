@@ -3,7 +3,7 @@ import CosetTypeset
 import PDFKit
 import SwiftUI
 
-enum NavigationPane { case files, search, git }
+enum NavigationPane { case files, search, references, git }
 enum WorkspaceMode { case split, source, paper }
 enum PresentedSheet: String, Identifiable {
     case share, log, git, branches, newFile, rename, delete, settings, marks, history, projectHistory, addLabel
@@ -190,6 +190,7 @@ final class Project: ObservableObject {
     @Published var softWrap = true
     @Published var linkEnvironments = true
     @Published var automaticCommands = true
+    @Published var continueLists = true
     @Published var assetRevision = 0
     @Published var joinInProgress = false
     @Published private(set) var switchingBranch = false
@@ -269,6 +270,7 @@ final class Project: ObservableObject {
         softWrap = defaults.object(forKey: "editor.wrap") as? Bool ?? true
         linkEnvironments = defaults.object(forKey: "editor.linkEnvironments") as? Bool ?? true
         automaticCommands = defaults.object(forKey: "editor.automaticCommands") as? Bool ?? true
+        continueLists = defaults.object(forKey: "editor.continueLists") as? Bool ?? true
         suggesting = defaults.bool(forKey: projectKey + ".suggesting")
         live = defaults.object(forKey: projectKey + ".live") as? Bool ?? true
         service.received = { [weak self] v in self?.receive(v) }

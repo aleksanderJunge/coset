@@ -32,6 +32,11 @@ struct ReferenceIndex {
     }
 
     let documents: [String: TeXReferences]
+    let order: [String]
+    let files: [ProjectFile]
+    let master: String
+    let theorems: [String: String]
+    let inputs: [String: [String]]
     let targets: [ReferenceTarget]
     let unlabelled: [ReferenceTarget]
     let reserved: Set<String>
@@ -52,7 +57,7 @@ struct ReferenceIndex {
         return nil
     }
 
-    private static let prefixes = [
+    static let prefixes = [
         "chapter": "ch", "section": "sec", "subsection": "sec", "subsubsection": "sec", "part": "part",
         "theorem": "thm", "lemma": "lem", "corollary": "cor", "proposition": "prop",
         "definition": "def", "example": "ex", "remark": "rem", "claim": "claim", "conjecture": "conj",
@@ -65,7 +70,7 @@ struct ReferenceIndex {
         "are", "every", "any", "which", "all", "emph", "text", "textbf", "textit", "mathbb",
     ]
 
-    private static func suggestion(_ kind: String, _ detail: String, used: Set<String>) -> String {
+    static func suggestion(_ kind: String, _ detail: String, used: Set<String>) -> String {
         let words = fold(detail).split { !$0.isASCII || (!$0.isNumber && !$0.isLetter) }
             .filter { $0.count > 1 && !fillers.contains(String($0)) }
         let slug = words.prefix(3).joined(separator: "-")
@@ -167,9 +172,9 @@ struct ReferenceIndex {
                 let suffix = bib ? ".bib" : ".tex"
                 guard !raw.isEmpty && !raw.hasPrefix("/") && !raw.hasPrefix("~") else { return nil }
                 let folder = ((paths[file] ?? "") as NSString).deletingLastPathComponent
-                // TeX normally resolves paths from the master. Also support
-                // chapters that resolve paths from their containing folder.
-                for root in [base, folder] {
+                // The compiler runs at the project root. Retain the two
+                // existing relative-path fallbacks for imported chapters.
+                for root in ["", base, folder] {
                     var path = root.split(separator: "/")
                     var outside = false
                     for part in raw.split(separator: "/") where part != "." {
@@ -241,6 +246,7 @@ struct ReferenceIndex {
             var unlabelled = [ReferenceTarget]()
             var reserved = Set<String>()
             var declarations = [String: String]()
+            var inputs = [String: [String]]()
             for doc in original.docs.values { reserved.formUnion(doc.labels.map(\.key)) }
             if !input.proposals.isEmpty {
                 for doc in reviewed.docs.values { reserved.formUnion(doc.labels.map(\.key)) }
@@ -248,6 +254,7 @@ struct ReferenceIndex {
             for file in visible.order {
                 guard let doc = visible.docs[file] else { continue }
                 declarations.merge(doc.theorems) { prior, next in prior == next ? prior : "" }
+                inputs[file] = doc.includes.compactMap { linked($0, from: file) }
             }
             for file in visible.order {
                 guard let doc = visible.docs[file], let path = paths[file] else { continue }
@@ -313,7 +320,9 @@ struct ReferenceIndex {
                 }
             }
             return ReferenceIndex(
-                documents: visible.docs, targets: targets, unlabelled: unlabelled, reserved: reserved,
+                documents: visible.docs, order: visible.order, files: input.files, master: input.master,
+                theorems: declarations,
+                inputs: inputs, targets: targets, unlabelled: unlabelled, reserved: reserved,
                 citations: bibliography.build(
                     input, paths: paths, visible: visible.bib, approved: Set(original.bib)),
                 catalog: commands.build(

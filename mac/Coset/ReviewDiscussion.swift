@@ -529,7 +529,7 @@ struct SuggestionDetail: View {
     }
     private func perform(_ action: Project.ReviewAction) {
         do {
-            try p.reviewSuggestion(row, action, comment: action == .reply ? reply : "")
+            try p.reviewWithReferences(row, action, comment: action == .reply ? reply : "")
             warning = ""
         } catch { warning = error.localizedDescription }
     }

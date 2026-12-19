@@ -18,6 +18,7 @@ struct CommandSlot: Equatable {
     var matched = false
     var inPicture = false
     var inAxis = false
+    var beforeSpace = false
 
     static func parse(_ text: NSString, at pos: Int, automatic: Bool) -> Self? {
         guard pos > 0, pos <= text.length else { return nil }
@@ -118,7 +119,12 @@ struct CommandSlot: Equatable {
         }
         slot.inAxis = stack.contains(where: TeXDeclarations.axes.contains)
         slot.inPicture = slot.inAxis || stack.contains("tikzpicture")
-        if slot.kind == .command { return slot }
+        if slot.kind == .command {
+            slot.parent = stack.last
+            let end = NSMaxRange(slot.token)
+            slot.beforeSpace = end < text.length && [9, 32].contains(text.character(at: end))
+            return slot
+        }
         slot.parent = stack.last
         if slot.kind == .end { return slot.parent == nil ? nil : slot }
         slot.matched = slot.hasBrace && next == slot.fragment
@@ -175,6 +181,12 @@ struct CommandSlot: Equatable {
         let n = item.name.utf16.count
         let afterName = token.location + n
         if kind == .command {
+            if item.name == "item", !hasBrace, !beforeSpace, let parent, LaTeXList.names.contains(parent) {
+                let marker = String(LaTeXList.marker(parent).dropFirst())
+                let after = token.location + marker.utf16.count
+                let fields = parent == "description" ? [after - 2, after] : []
+                return Expansion(edit: SourceEdit(token, marker), caret: fields.first ?? after, fields: fields)
+            }
             let count = hasBrace ? 0 : item.fieldCount
             let fields = (0..<count).map { afterName + 2 * $0 + 1 }
             let text = item.name + String(repeating: "{}", count: count)
@@ -182,7 +194,9 @@ struct CommandSlot: Equatable {
                 edit: SourceEdit(token, text), caret: fields.first ?? afterName,
                 fields: count > 1 ? fields + [afterName + 2 * count] : [],
                 handoff: count > 0
-                    && (["begin", "end"].contains(item.name) || TeXReferences.commands.contains(item.name)))
+                    && (["begin", "end"].contains(item.name) || TeXReferences.commands.contains(item.name)
+                        || ParameterChoice.supports(item.name))
+            )
         }
         if kind == .end || !buildBlock {
             // An existing closing brace must stay out of the replacement
@@ -190,14 +204,15 @@ struct CommandSlot: Equatable {
             return Expansion(edit: SourceEdit(token, item.name + (hasBrace ? "" : "}")), caret: afterName + 1)
         }
         let tokenAndBrace = NSRange(location: token.location, length: token.length + (hasBrace ? 1 : 0))
-        let list = ["itemize", "enumerate", "description"].contains(item.name)
-        let body = prefix + (item.name == "document" ? "" : indent) + (list ? "\\item " : "")
+        let marker = LaTeXList.names.contains(item.name) ? LaTeXList.marker(item.name) : ""
+        let body = prefix + (item.name == "document" ? "" : indent) + marker
         let arguments = String(repeating: "{}", count: item.fieldCount)
         let opening = item.name + "}"
         let content = opening + arguments + newline + body
         let insertion = content + newline + prefix + "\\end{" + item.name + "}"
         let bodyCaret = token.location + content.utf16.count
-        let positions = (0..<(arguments.utf16.count / 2)).map { afterName + 2 + 2 * $0 }
+        var positions = (0..<(arguments.utf16.count / 2)).map { afterName + 2 + 2 * $0 }
+        if item.name == "description" { positions.append(bodyCaret - 2) }
         return Expansion(
             edit: SourceEdit(tokenAndBrace, insertion), caret: positions.first ?? bodyCaret,
             fields: positions.isEmpty ? [] : positions + [bodyCaret])

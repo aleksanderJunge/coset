@@ -39,11 +39,15 @@ Playback stops on a failed line movement or missing search target. Nested calls 
 
 ## References and completion
 
-In Insert mode, type `\ref{` or `\cite{` and search by key or a few words. Use the arrow keys and Tab to choose a result. Escape closes the list and returns to Normal mode. In Normal mode, **Control-]** follows a reference or citation to its definition. **Control-T** returns to the previous position.
+In Insert mode, type `\ref{` or `\cite{` and search by key or a few words. Use the arrow keys and Return, keypad Enter or Tab to choose a result. Insert mappings take priority. **Shift–Return** starts a plain line. Escape closes the list and returns to Normal mode. In Normal mode, **Control-]** follows a reference or citation to its definition. **Control-T** returns to the previous position.
 
 Place the cursor on `proof` inside `\begin{proof}`. Type `ciwequation` and press Escape. Coset changes the matching ending in the same file to `\end{equation}`. One `u` restores both names. To edit them separately, turn off linked environment names in Settings.
 
 When a command takes several arguments, Tab advances through them. The completion list takes priority while it is visible. A recorded completion replays the chosen text, even if the order of the list changes.
+
+In an `itemize`, `enumerate` or `description` block, Return in Insert mode continues the list at the current indentation. Shift–Return keeps writing the same item on another line. In a description, Return or Tab moves from the term to its text. On an empty final item after another item, Return steps outside the matching end. Disable this in **Settings → Editor**.
+
+Use **⌃⌘R** on a key to find its definitions and uses, including from the bibliography. You can also choose **View → Check References**.
 
 ## Matching commands and scrolling
 

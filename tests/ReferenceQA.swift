@@ -75,6 +75,7 @@ extension QA {
             }
         }
         try await checkEnvironmentEdits(alice, bob, writer, guest, press: press)
+        try await checkWriting(alice, bob, writer, guest, press: press)
         try await checkCommands(alice, bob, writer, guest, press: press)
         let trial = #"See also \ref{lag"#
         let completed = #"See also \ref{thm:lagrange}"#
@@ -325,7 +326,8 @@ extension QA {
         press("u")
         try require(writer.string == original, "Escape recorded an edit")
         let mapping = CosetApp.shared.home.appendingPathComponent("Reference keys.vim")
-        try "inoremap <Tab> Z\nnnoremap <C-]> 0\n".write(to: mapping, atomically: true, encoding: .utf8)
+        try "inoremap <Tab> Z\ninoremap <CR> Y\nnnoremap <C-]> 0\n"
+            .write(to: mapping, atomically: true, encoding: .utf8)
         settings.add([mapping])
         try require(settings.issues.isEmpty, "Reference key mappings rejected")
         writer.setSelectedRange(caret(blank))
@@ -335,6 +337,13 @@ extension QA {
         try require(writer.string.contains(#"\ref{lagZ"#), "Picker overrode inoremap")
         press("u")
         try require(writer.string == original, "Mapped typing undo failed")
+        writer.setSelectedRange(caret(blank))
+        press(#"i\ref{lag"#)
+        try await waitForPicker("thm:lagrange")
+        press("<CR><Esc>")
+        try require(writer.string.contains(#"\ref{lagY"#), "Picker overrode a Return mapping")
+        press("u")
+        try require(writer.string == original, "Mapped Return undo failed")
         for file in settings.files { settings.remove(file) }
         settings.activate(false)
         bob.select(bob.masterID)
@@ -504,6 +513,26 @@ extension QA {
         }
         bob.setReviewView(.suggestions)
         try await wait("return to suggested label") { guest.string == labelled }
+        guard let proposedUse = alice.suggestions.first(where: { $0.pending && $0.anchor.file == home })
+        else { throw CosetError("Missing linked reference suggestion") }
+        try alice.reviewWithReferences(proposedUse, .accept)
+        try await wait("unapproved label warning") { window.attachedSheet != nil }
+        guard let alert = window.attachedSheet else { throw CosetError("No dependent reference warning") }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        alert.contentView?.layoutSubtreeIfNeeded()
+        capture(alert, "ReferenceDependency")
+        window.endSheet(alert, returnCode: .alertFirstButtonReturn)
+        try await wait("inspect definition without approving") {
+            alice.pane == .references && alice.references.focus == ReferenceKey(chosen, citation: false)
+                && alice.references.report?.entries[ReferenceKey(chosen, citation: false)]?.definitions.count == 1
+                && window.attachedSheet == nil
+        }
+        try require(
+            alice.openSuggestionsCount == 2 && alice.sources[home] == original
+                && alice.sources[chapter] == target, "Inspecting a dependency approved a suggestion")
+        alice.choosePane(.files)
+        try require(window.makeFirstResponder(writer), "Lost the editor after inspecting a reference")
+        output("PASS  Accepting a reference before its label warns and inspection preserves both proposals")
         writer.history.undo()
         try await wait("undo both suggestions") {
             writer.string == before && guest.string == target && bob.openSuggestionsCount == 1

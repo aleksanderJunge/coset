@@ -123,7 +123,7 @@ struct CommandCatalog {
             "operatorname", "text", "mathclap", "mathllap", "mathrlap", "tag":
             return 1
         default:
-            if TeXReferences.commands.contains(symbol.name) { return 1 }
+            if TeXReferences.commands.contains(symbol.name) || ParameterChoice.supports(symbol.name) { return 1 }
             return symbol.arguments
         }
     }

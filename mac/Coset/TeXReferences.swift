@@ -12,6 +12,10 @@ struct ReferenceArgument: Equatable {
     let end: End
     var closing: Int
     let independent: Bool
+    // Definitions and file names use the same slot editing rules, but
+    // must never appear among the references to a key.
+    var labelSite: TeXReferences.Site?
+    var isParameter: Bool { command == "label" || ParameterChoice.files.contains(command) }
 
     func contains(_ at: Int) -> Bool { slot.location <= at && at <= NSMaxRange(slot) }
 
@@ -41,7 +45,7 @@ struct ReferenceArgument: Equatable {
 
     /// Cheap gate for ordinary typing. The full scanner still decides if
     /// this is a real reference (e.g. outside a verbatim block).
-    static func possible(_ text: NSString, at: Int) -> Bool {
+    static func possible(_ text: NSString, at: Int, parameters: Bool = true) -> Bool {
         guard at > 0, at <= text.length else { return false }
         let from = max(0, at - 1536)
         let range = NSRange(location: from, length: at - from)
@@ -60,8 +64,8 @@ struct ReferenceArgument: Equatable {
         var start = before
         while start > from && TeXReferences.letter(text.character(at: start - 1)) { start -= 1 }
         guard start > from, text.character(at: start - 1) == 92 else { return false }
-        return TeXReferences.commands.contains(
-            text.substring(with: NSRange(location: start, length: before - start)))
+        let name = text.substring(with: NSRange(location: start, length: before - start))
+        return TeXReferences.commands.contains(name) || parameters && ParameterChoice.supports(name)
     }
 }
 
@@ -98,7 +102,7 @@ struct TeXReferences {
     }
     /// A balanced, potentially numbered object without a label. The
     /// insertion point is the end of its heading, caption or opening tag.
-    struct Site {
+    struct Site: Equatable {
         let environment: String?
         let kind: String
         let title: String
@@ -112,7 +116,9 @@ struct TeXReferences {
     private(set) var labels: [Label] = []
     private(set) var includes: [String] = []
     private(set) var bibliographies: [String] = []
+    private(set) var bibItems: [Label] = []
     private(set) var arguments: [ReferenceArgument] = []
+    private(set) var parameters: [ReferenceArgument] = []
     private(set) var declarations = TeXDeclarations()
     struct Environment {
         let name: String
@@ -121,6 +127,12 @@ struct TeXReferences {
     }
     private(set) var environments = [Environment]()
     private(set) var ignored = [NSRange]()
+    struct ListItem {
+        let name: String
+        let first: Bool
+        var start: Int
+    }
+    private(set) var listItems = [ListItem]()
 
     static let citations: Set<String> = [
         "cite", "Cite", "nocite", "citet", "Citet", "citep", "Citep",
@@ -159,6 +171,8 @@ struct TeXReferences {
         var blocked: Bool
         var caption = false
         var labels: [Int] = []
+        var hasItem = false
+        var braceDepth = 0
     }
 
     static func letter(_ c: UInt16) -> Bool { (65...90).contains(c) || (97...122).contains(c) || c == 64 }
@@ -190,6 +204,10 @@ struct TeXReferences {
             if arg.end == .brace && (at == arg.closing || at == arg.closing + 1) { return arg }
         }
         return nil
+    }
+
+    func completion(at: Int) -> ReferenceArgument? {
+        argument(at: at) ?? parameters.first(where: { $0.contains(at) })?.bounded(at: at)
     }
 
     /// Display the real command, including a star, whitespace or other
@@ -268,11 +286,28 @@ struct TeXReferences {
             for j in environments.indices where environments[j].start > old.token.location {
                 result.environments[j].start += delta
             }
+            for j in listItems.indices where listItems[j].start > old.token.location {
+                result.listItems[j].start += delta
+            }
+            for j in parameters.indices {
+                if parameters[j].start > old.slot.location { result.parameters[j].start += delta }
+                if parameters[j].slot.location > old.slot.location {
+                    result.parameters[j].slot.location += delta
+                    result.parameters[j].token.location += delta
+                    result.parameters[j].closing += delta
+                }
+                if let site = parameters[j].labelSite, site.header.location > old.slot.location {
+                    result.parameters[j].labelSite?.header.location += delta
+                }
+            }
             for j in sites.indices where sites[j].header.location > old.token.location {
                 result.sites[j].header.location += delta
             }
             for j in labels.indices where labels[j].range.location > old.token.location {
                 result.labels[j].range.location += delta
+            }
+            for j in bibItems.indices where bibItems[j].range.location > old.token.location {
+                result.bibItems[j].range.location += delta
             }
         }
         return result
@@ -428,7 +463,8 @@ struct TeXReferences {
             return next
         }
         func reference(_ name: String, _ after: Int) -> [ReferenceArgument] {
-            let open = skip(Self.citations.contains(name) ? citationStart(after) : after)
+            let options = Self.citations.contains(name) || ParameterChoice.files.contains(name)
+            let open = skip(options ? citationStart(after) : after)
             guard open < n, u[open] == 123 else { return [] }
             var result: [ReferenceArgument] = []
             var a = open + 1
@@ -460,7 +496,8 @@ struct TeXReferences {
                         }
                     }
                 }
-                if next < n && u[next] == 44 && Self.lists.contains(name) {
+                if next < n && u[next] == 44 && (Self.lists.contains(name) || ParameterChoice.lists.contains(name))
+                {
                     end = .comma
                 } else if next < n && u[next] == 125 {
                     end = .brace
@@ -488,6 +525,7 @@ struct TeXReferences {
             return result
         }
         var packageDepth = 0
+        var braceDepth = 0
         var pending: (start: Int, value: TeXDeclarations.Condition)?
         var active = [(depth: Int, value: TeXDeclarations.Condition)]()
         while i < n {
@@ -498,7 +536,10 @@ struct TeXReferences {
                 continue
             }
             guard u[i] == 92, i + 1 < n else {
-                if package && literal == nil {
+                if !package && literal == nil {
+                    if u[i] == 123 { braceDepth += 1 }
+                    if u[i] == 125 { braceDepth = max(0, braceDepth - 1) }
+                } else if package && literal == nil {
                     if u[i] == 123 {
                         packageDepth += 1
                         if let next = pending, next.start == i, active.count < 16 {
@@ -558,6 +599,9 @@ struct TeXReferences {
                 advance(j)
                 continue
             }
+            if !package && ParameterChoice.files.contains(name) {
+                parameters.append(contentsOf: reference(name, j))
+            }
             switch name {
             case "verb", "Verb", "lstinline":
                 if name == "lstinline", let option = group(j, optional: true) { j = option.next }
@@ -575,6 +619,17 @@ struct TeXReferences {
                     // An empty name explicitly marks an unnumbered theorem.
                     theorems[env.value] = starred ? "" : compact(title.value)
                     j = title.next
+                }
+            case "bibitem":
+                if let g = group(group(j, optional: true)?.next ?? j), plain(g.value),
+                    !g.value.contains(where: { $0.isWhitespace || $0 == "," })
+                {
+                    let length = g.value.utf16.count
+                    bibItems.append(
+                        Label(
+                            key: g.value, kind: "Bibliography", detail: excerpt(g.next, n), body: "", line: line,
+                            range: NSRange(location: g.next - 1 - length, length: length), citation: true))
+                    j = g.next
                 }
             case "bibliography", "nobibliography", "addbibresource", "addglobalbib", "addsectionbib":
                 if let g = group(group(j, optional: true)?.next ?? j) {
@@ -637,7 +692,15 @@ struct TeXReferences {
                     frames.append(
                         Frame(
                             name: env, kind: kind, title: title, body: end,
-                            header: NSRange(location: i, length: end - i), line: line, blocked: malformed))
+                            header: NSRange(location: i, length: end - i), line: line, blocked: malformed,
+                            braceDepth: braceDepth))
+                }
+            case "item":
+                if !starred, let parent = frames.last, LaTeXList.names.contains(parent.name),
+                    parent.braceDepth == braceDepth
+                {
+                    listItems.append(ListItem(name: parent.name, first: !parent.hasItem, start: i))
+                    frames[frames.count - 1].hasItem = true
                 }
             case "caption":
                 if let index = frames.lastIndex(where: { $0.kind == "Figure" || $0.kind == "Table" }),
@@ -654,6 +717,27 @@ struct TeXReferences {
                 if let k = frames.lastIndex(where: { $0.kind == "Equation" }) { frames[k].blocked = true }
             case "label":
                 let owner = frames.lastIndex(where: { $0.kind != nil })
+                if var slot = reference(name, j).first {
+                    if let owner, slot.key.isEmpty || slot.end == .missing {
+                        let frame = frames[owner]
+                        if let kind = frame.kind, !frame.blocked, !frame.name.hasSuffix("*") || frame.caption,
+                            !["Figure", "Table"].contains(kind) || frame.caption
+                        {
+                            let body = frame.title.isEmpty ? statement(frame) : ""
+                            let nearby =
+                                body.isEmpty && frame.title.isEmpty && slot.end == .brace
+                                ? excerpt(slot.closing + 1, n) : body
+                            slot.labelSite = Site(
+                                environment: frame.name, kind: kind, title: frame.title, body: nearby,
+                                line: frame.line, header: frame.header)
+                        }
+                    } else if owner == nil, let heading = pendingHeading, NSMaxRange(heading.header) <= i,
+                        skip(NSMaxRange(heading.header)) == i
+                    {
+                        slot.labelSite = heading
+                    }
+                    parameters.append(slot)
+                }
                 // A computed or half-written label also means that adding
                 // another one here would be unsafe.
                 if let owner { frames[owner].blocked = true } else { pendingHeading = nil }

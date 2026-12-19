@@ -71,6 +71,7 @@ final class VimSession {
         case reference(command: String, fragment: String, cursor: Int, key: String, proposed: Bool)
         case completion(CommandChoice, CommandSlot.Kind, fragment: String, query: String, expansion: String)
         case field(back: Bool)
+        case plainReturn
     }
     private var macros = [String: [Stroke]]()
     private var recording: String?
@@ -351,6 +352,12 @@ final class VimSession {
     private func play(_ stroke: Stroke) {
         switch stroke {
         case .key(let key): run(key)
+        case .plainReturn:
+            guard mode == .insert else {
+                stopMacro("Macro stopped outside Insert mode")
+                return
+            }
+            editor.insertSourceLine(plain: true)
         case .field(let back):
             guard mode == .insert, editor.stepField(back: back, replay: true) else {
                 stopMacro("Macro stopped outside a command argument")
@@ -379,12 +386,28 @@ final class VimSession {
             let selection = editor.selectedRange()
             guard mode == .insert, let project, selection.length == 0,
                 !proposed || project.suggesting,
-                let slot = TeXReferences(project.activeText).argument(at: selection.location),
+                let slot = TeXReferences(project.activeText).completion(at: selection.location),
                 slot.command == command, slot.key.sameSource(as: fragment),
                 selection.location - slot.token.location == cursor
             else {
                 stopMacro("Macro stopped at a different reference argument")
                 return
+            }
+            if slot.isParameter {
+                // A macro must never manufacture a duplicate label or
+                // include a file that has disappeared since recording.
+                let snapshot = ReferenceIndex.Cache(useInstalled: false)
+                    .build(
+                        .init(
+                            master: project.masterID, files: project.files, sources: project.sources,
+                            proposals: project.reviewTexts, originalOnly: project.reviewView == .original))
+                guard
+                    ParameterChoice.matches(slot, at: selection.location, file: project.activeID, in: snapshot)
+                        .contains(where: { $0.value.sameSource(as: key) })
+                else {
+                    stopMacro("Macro stopped because the label or path is no longer available")
+                    return
+                }
             }
             let (edit, caret) = slot.completion(key)
             guard editor.applyEdits([edit], cursor: caret) else {
@@ -529,6 +552,12 @@ final class VimSession {
             return true
         }
         if mode == .insert && key == "<Tab>" && flags.contains(.shift) && editor.handleField(event) { return true }
+        if mode == .insert && SourceView.plainReturn(event) {
+            flushMapping()
+            record(.plainReturn)
+            editor.insertSourceLine(plain: true)
+            return true
+        }
         if mode == .insert
             && (flags.contains(.option) || flags.contains(.control) || flags.contains(.shift) && key.count > 1)
         {

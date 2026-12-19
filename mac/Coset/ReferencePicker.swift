@@ -30,7 +30,8 @@ final class ReferencePicker: NSView {
     /// Keep a full row visible even near the last line of the document.
     func show(
         in editor: SourceView, at offset: Int, anchor: Int?, targets: [ReferenceTarget], selection: Int?,
-        navigating: Bool, suggesting: Bool, slot: CommandSlot?, commands: [CommandChoice]
+        navigating: Bool, suggesting: Bool, slot: CommandSlot?, commands: [CommandChoice],
+        parameters: [ParameterChoice]
     ) -> Bool {
         guard let host = editor.enclosingScrollView, let caret = editor.position(offset) else { return false }
         let visible = editor.visibleRect
@@ -43,13 +44,15 @@ final class ReferencePicker: NSView {
         let ideal = 5 * Self.rowHeight + Self.footer + 6
         let up = below < ideal && above > below
         let citing = targets.first?.citation != nil
-        let count = slot == nil ? targets.count : commands.count
+        let count = slot == nil ? (parameters.isEmpty ? targets.count : parameters.count) : commands.count
         func content(_ i: Int) -> Item {
             if let slot { return Item(commands[i], slot: slot) }
+            if !parameters.isEmpty { return Item(parameters[i]) }
             return Item(targets[i])
         }
         let label = slot.map { $0.kind == .command ? "Command completions" : "Environment completions" }
-        setAccessibilityLabel(label ?? (citing ? "Citation completions" : "Reference completions"))
+        let argument = parameters.first.map { $0.isLabel ? "New label" : "Project files" }
+        setAccessibilityLabel(label ?? argument ?? (citing ? "Citation completions" : "Reference completions"))
         let width = min(citing ? 510 : 436, floor(safe.width))
         let rows = min(5, count, Int(((up ? above : below) - Self.footer - 6) / Self.rowHeight))
         guard rows > 0, width >= 205 else { return false }
@@ -66,16 +69,32 @@ final class ReferencePicker: NSView {
         frame = editor.convert(rect, to: host)
         start = min(start, count - rows)
         if let selection { start = max(0, min(selection, max(start, selection - rows + 1))) } else { start = 0 }
-        for row in subviews { row.removeFromSuperview() }
-        for i in start..<(start + rows) {
-            let item = content(i)
-            let button = Row(
-                target: item, selected: selection == i, onClick: { [choose] in choose?(i) })
-            button.frame = NSRect(
-                x: 4, y: 4 + CGFloat(i - start) * Self.rowHeight,
-                width: width - 8, height: Self.rowHeight - 1)
-            button.configure()
-            addSubview(button)
+        // Narrowing a query can leave all five visible rows unchanged.
+        // Keep the AppKit views in that case, but refresh their generation-
+        // checked actions. Never recycle a button for a different choice.
+        let visibleItems = (start..<(start + rows)).map(content)
+        let buttons = subviews.compactMap { $0 as? Row }
+        let reuse =
+            buttons.count == rows
+            && buttons.indices.allSatisfy { row in
+                let button = buttons[row]
+                return button.item.same(as: visibleItems[row]) && button.current == (selection == start + row)
+                    && button.frame.width == width - 8
+            }
+        for view in subviews where !reuse || !(view is Row) { view.removeFromSuperview() }
+        for (row, item) in visibleItems.enumerated() {
+            let i = start + row
+            let click: () -> Void = { [choose] in choose?(i) }
+            if reuse {
+                buttons[row].onClick = click
+            } else {
+                let button = Row(target: item, selected: selection == i, onClick: click)
+                button.frame = NSRect(
+                    x: 4, y: 4 + CGFloat(row) * Self.rowHeight,
+                    width: width - 8, height: Self.rowHeight - 1)
+                button.configure()
+                addSubview(button)
+            }
         }
         let hint: String
         let narrow = width < 325
@@ -93,7 +112,7 @@ final class ReferencePicker: NSView {
                 }
             } else {
                 let action = navigating ? "Open" : item.action
-                hint = narrow ? "↑↓   ⇥ \(action)   Esc" : "↑↓ Choose      ⇥ \(action)      Esc Close"
+                hint = narrow ? "↑↓   ↩  ⇥ \(action)" : "↑↓ Choose     ↩ or ⇥ \(action)     Esc Close"
             }
         } else {
             hint = citing ? "Citation changed   ·   ↑↓ Choose again" : "Label changed   ·   ↑↓ Choose again"
@@ -165,8 +184,28 @@ final class ReferencePicker: NSView {
         var citation: BibTeX.Credit?
         var kind = ""
         var action = "Insert"
+        var targetID: ReferenceTarget.ID?
+        var fileID: String?
+
+        func same(as other: Item) -> Bool {
+            targetID == other.targetID && fileID == other.fileID && citation === other.citation
+                && title.sameSource(as: other.title) && key.sameSource(as: other.key)
+                && location.sameSource(as: other.location) && proposed == other.proposed
+                && needsLabel == other.needsLabel && command == other.command
+                && kind == other.kind && action == other.action
+        }
+
+        init(_ value: ParameterChoice) {
+            fileID = value.file
+            title = value.value
+            location = value.detail
+            key = value.badge
+            proposed = false
+            command = true
+        }
 
         init(_ target: ReferenceTarget) {
+            targetID = target.id
             title = target.title
             key = target.key
             location = target.location
@@ -252,7 +291,7 @@ final class ReferencePicker: NSView {
     private final class Row: NSButton {
         let item: Item
         let current: Bool
-        let onClick: () -> Void
+        var onClick: () -> Void
         private var hovered = false
         override var acceptsFirstResponder: Bool { false }
         override var isFlipped: Bool { true }

@@ -49,6 +49,7 @@ struct Sidebar: View {
             HStack(spacing: 4) {
                 tab(.files, "folder", "Files")
                 tab(.search, "magnifyingglass", "Search")
+                tab(.references, "link", "References")
                 tab(.git, "arrow.triangle.branch", "Git")
             }
             .padding(.horizontal, 9).frame(height: 40)
@@ -56,6 +57,7 @@ struct Sidebar: View {
             switch p.pane {
             case .files: browser
             case .search: search
+            case .references: ReferencePane(p: p, navigation: p.references)
             case .git: GitPane(project: p, git: p.git)
             }
         }
@@ -69,9 +71,10 @@ struct Sidebar: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 12.5, weight: on ? .medium : .regular))
-                if on { Text(title).font(.system(size: 12, weight: .medium)) }
+                if on { Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.86) }
             }
-            .foregroundStyle(on ? Paint.accent : Paint.faint).frame(maxWidth: .infinity, minHeight: 26)
+            .foregroundStyle(on ? Paint.accent : Paint.faint)
+            .frame(minWidth: on ? (pane == .references ? 82 : 63) : 20, maxWidth: .infinity, minHeight: 26)
             .background(on ? Paint.paper : Color.clear, in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(on ? Paint.line : Color.clear))
             .contentShape(Rectangle())

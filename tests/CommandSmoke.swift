@@ -51,6 +51,10 @@ import Foundation
             expected: #"\begin{prop}\begin{demo}\end{demo}\end{prop}|"#)
         tryIt(#"\begin{prop}\begin{demo}\end{prop}\end{|"#, name: "demo", expected: nil)
         tryIt(#"\begin{it|"#, name: "itemize", expected: "\\begin{itemize}\n  \\item |\n\\end{itemize}")
+        tryIt(
+            #"\begin{des|"#, name: "description", expected: "\\begin{description}\n  \\item[|] \n\\end{description}"
+        )
+        tryIt("\\begin{enumerate}\n  \\it|", name: "item", expected: "\\begin{enumerate}\n  \\item |")
         for trial in [
             #"A % \sec|"#, #"\\sec|"#, #"\verb+\sec|+"#, #"\begin{verbatim}\sec|\end{verbatim}"#,
             #"\begin{lstlisting}\sec|"#, #"\end{document}\sec|"#, #"\newcommand{\foo}{\sec|}"#,
