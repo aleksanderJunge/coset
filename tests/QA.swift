@@ -65,6 +65,19 @@ enum QA {
             return
         }
         guard let p = CosetApp.shared.current, let window = p.window else { return }
+        if CommandLine.arguments.contains("--reading") {
+            Task { @MainActor in
+                do {
+                    try await checkReading(p, window)
+                    output("PASS  Local reading and navigation")
+                    await finish(0)
+                } catch {
+                    output("FAIL  " + error.localizedDescription)
+                    await finish(1)
+                }
+            }
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
             output(
                 "Opened \(p.files.map(\.path)), \(p.pageCount) pages, \(p.result?.duration ?? -1) ms. \(p.syncError) \(p.issue)"
@@ -793,6 +806,43 @@ extension QA {
         view.update(one)
         let first = view.front
         try await wait("initial PDF layout") { first.document?.pageCount == 4 && !first.visiblePages.isEmpty }
+        for flipped in [true, false] {
+            let source = Viewport(CGRect(x: 12, y: 37, width: 430, height: 600), flipped: flipped)
+            let paper = Viewport(CGRect(x: 19, y: 112, width: 330, height: 500), flipped: flipped)
+            for height: CGFloat in [0.15, 0.50, 0.85] {
+                let start = source.coordinate(height)
+                let fraction = source.fraction(start)
+                let target = paper.origin(851, at: fraction)
+                let after = Viewport(CGRect(origin: target, size: paper.rect.size), flipped: flipped)
+                try require(abs(after.fraction(851) - height) < 0.0001 && target.x == 19,
+                    "Content fraction changed with unequal clip heights or flipped coordinates")
+            }
+        }
+        let gap = CGRect(x: 0, y: 200, width: 450, height: 600)
+        let other = CGRect(x: 0, y: 15, width: 390, height: 500)
+        let throughGap = ReadingCoordinator.interpolate([(100, 90), (900, 310)], in: gap, other: other)
+        let float = ReadingCoordinator.interpolate([(260, 490), (530, 260)], in: gap, other: other)
+        try require(throughGap?.0 == 200 && throughGap?.1 == 0.5 && float?.0 == 260,
+            "Lost correspondence across a comment or interpolated a reversed float")
+        try require(ReadingCoordinator.interpolate([(110, 300)], in: gap, other: other) == nil,
+            "An invisible passage moved the other pane")
+        for factor in [1.0, 1.65, 0.75] {
+            first.magnify(factor)
+            for fraction: CGFloat in [0.15, 0.50, 0.85] {
+                first.place(.init(page: 2, y: 410, fraction: fraction))
+                let point = first.spot(at: fraction)
+                try require(point?.page == 2 && abs((point?.y ?? 0) - 410) < 1.5, "PDF clip conversion")
+            }
+        }
+        first.place(.init(page: 1, y: 2, fraction: 0.85))
+        let clip = first.readingClip!
+        try require(abs(clip.bounds.minY - clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: -900)).minY) < 1,
+            "Top edge did not clamp")
+        first.place(.init(page: 4, y: 754, fraction: 0.15))
+        try require(abs(clip.bounds.minY - clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: 900)).minY) < 1,
+            "Bottom edge did not clamp")
+        first.fit()
+        output("PASS  Independent 15, 50 and 85 percent geometry, scaling, horizontal position and both edges")
         first.magnify(1.7)
         first.align(
             to: .init(origin: CGPoint(x: 38, y: 630), size: first.bounds.size, scale: first.scaleFactor, fit: false)

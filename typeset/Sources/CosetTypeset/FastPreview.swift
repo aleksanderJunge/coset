@@ -237,6 +237,7 @@ final class FastPreview {
 
     func pass(
         _ input: BuildInput, anticipating focus: TypesetFocus? = nil, checkpoint: (() -> Scratch?)? = nil,
+        indexing: (SyncTeXIndex.Snapshot) -> SyncTeXIndex? = { SyncTeXIndex($0) },
         continuing: () -> Bool = { true }
     ) throws -> TypesetResult {
         let timer = Stopwatch()
@@ -315,10 +316,13 @@ final class FastPreview {
         settled = true
         let label = native ? "Fast preview · complete from saved TeX state"
             : resumed ? "Fast preview · resumed at the edit" : "Fast preview"
+        let navigation = SyncTeXIndex.Snapshot(pdf: url, input: input, previousRoots: job.navigationRoots)
+            .flatMap(indexing)
         return TypesetResult(
             pdf: bytes, log: label + "\n" + log, problems: issues, duration: timer.milliseconds, passes: passes,
             bibliography: false,
-            pdfFile: url, accelerated: true, resumed: resumed, fromCheckpoint: native)
+            pdfFile: url, navigation: navigation,
+            accelerated: true, resumed: resumed, fromCheckpoint: native)
     }
 
     static func hasNavigation(in folder: Scratch, job: String) -> Bool {

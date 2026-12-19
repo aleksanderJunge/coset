@@ -57,6 +57,7 @@ final class PaperStack: NSView {
     private var check: DispatchWorkItem?
     private var deadline: DispatchWorkItem?
     #if COSET_QA
+        var onStage: ((PaperView) -> Void)?
         private(set) var readySwaps = 0
         private(set) var fallbackSwaps = 0
     #endif
@@ -92,6 +93,7 @@ final class PaperStack: NSView {
         next.tileDrawn = nil
         front = next
         project?.preview = next
+        project?.reading.paperReady(next)
         old.retire()
         if hadFocus { window?.makeFirstResponder(next) }
     }
@@ -128,6 +130,7 @@ final class PaperStack: NSView {
             return
         }
         let version = project?.pdfVersion ?? 0
+        let map = project?.lastPDF == data ? project?.readingMap : nil
         guard version >= surface.version else { return }
         if resetHold != nil {
             queued = data
@@ -135,19 +138,30 @@ final class PaperStack: NSView {
         }
         if data == front.displayed {
             if surface.version >= 0 { surface.clear() }
+            if front.map !== map {
+                front.map = map
+                project?.reading.paperReady(front)
+            }
             if staging != nil { discard() }
             return
         }
         if let staging {
+            if staging.displayed == data {
+                staging.map = map
+                stagingVersion = version
+            }
             queued = staging.displayed == data ? nil : data
             return
         }
         guard front.document != nil else {
             surface.clear()
+            front.map = map
             front.load(data)
+            project?.reading.paperReady(front)
             return
         }
         let next = newView()
+        next.map = map
         guard window != nil, bounds.width > 1, bounds.height > 1 else {
             surface.clear()
             next.load(data, at: front.reading)
@@ -155,6 +169,7 @@ final class PaperStack: NSView {
                 next.retire()
                 return
             }
+            project?.reading.reflow(from: front, to: next)
             install(next)
             next.report()
             return
@@ -174,6 +189,10 @@ final class PaperStack: NSView {
             return
         }
         next.layoutSubtreeIfNeeded()
+        project?.reading.reflow(from: front, to: next)
+        #if COSET_QA
+            onStage?(front)
+        #endif
         // PDFKit can finish its first scroll layout on the following run loop.
         DispatchQueue.main.async { [weak self, weak next] in
             guard let self, let next, self.staging === next else { return }
@@ -192,6 +211,7 @@ final class PaperStack: NSView {
         if position?.scale != reading.scale || position?.size != reading.size { tiles = PaperTiles() }
         position = reading
         view.align(to: reading)
+        project?.reading.reflow(from: front, to: view)
         view.displayIfNeeded()
         scheduleCheck()
     }

@@ -1,0 +1,401 @@
+import Foundation
+import zlib
+
+/// Immutable, owned by the bytes of one completed PDF. All lines and pages
+/// are one based. Coordinates are PDF points down from the media box top.
+/// Freeze the sidecar on the compiler queue before its scratch folder is reused.
+public final class SyncTeXIndex: Sendable {
+    public struct Hit: Sendable, Equatable {
+        public let path: String
+        public let line: Int
+        public let page: Int
+        public let x: Double
+        public let endX: Double
+        public let y: Double
+        /// Where this rendered row falls within a wrapped source line.
+        public let progress: Double
+    }
+
+    private struct Source: Sendable {
+        let starts: [Int]
+        let lines: [Substring]
+        let lengths: [Int]
+        let unique: [Substring: Int]
+        let printed: [Int]
+        let rows: [Int: [Hit]]
+
+        init(_ data: Data, runs: [Int: [Run]], path: String) {
+            let text = String(decoding: data, as: UTF8.self)
+            lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
+            var starts = [Int]()
+            var lengths = [Int]()
+            var offset = 0
+            var unique = [Substring: Int]()
+            var rows = [Int: [Hit]]()
+            for (i, line) in lines.enumerated() {
+                let number = i + 1
+                starts.append(offset)
+                lengths.append(line.utf16.count)
+                offset += lengths[i]
+                if line.endIndex < text.endIndex { offset += text[line.endIndex].utf16.count }
+                guard var list = runs[number], !list.isEmpty else { continue }
+                let body = line.drop(while: { $0.isWhitespace })
+                // Running headers and footers often carry the line at
+                // shipout, including a blank or a page-breaking command.
+                guard !body.isEmpty, body.first != "%", !body.hasPrefix("\\end{document}"),
+                    !body.hasPrefix("\\clearpage"), !body.hasPrefix("\\newpage")
+                else { continue }
+                list.sort { ($0.page, $0.y) < ($1.page, $1.y) }
+                // An input used repeatedly is not a unique forward target.
+                // Avoid guessing between separate copies, even on one page.
+                if zip(list, list.dropFirst())
+                    .contains(where: {
+                        $1.page > $0.page + 1 || ($1.page == $0.page && $1.y - $0.y > 58)
+                            || ($1.page != $0.page && $1.y >= $0.y)
+                    })
+                {
+                    continue
+                }
+                unique[line] = unique[line] == nil ? number : 0
+                rows[number] = list.enumerated()
+                    .map { n, row in
+                        Hit(
+                            path: path, line: number, page: row.page, x: row.x, endX: row.endX, y: row.y,
+                            progress: (Double(n) + 0.5) / Double(list.count))
+                    }
+            }
+            self.starts = starts
+            self.lengths = lengths
+            self.unique = unique
+            self.rows = rows
+            printed = rows.keys.sorted()
+        }
+    }
+    private let files: [String: Source]
+    private let pages: [Int: [Hit]]
+    public let pageCount: Int
+
+    public func line(_ path: String, at offset: Int) -> Int? {
+        guard let file = files[path], offset >= 0, let end = file.starts.last, let last = file.lengths.last,
+            offset <= end + last
+        else { return nil }
+        return file.starts.lowerBound(offset + 1)
+    }
+    public func range(_ path: String, line: Int) -> NSRange? {
+        guard line > 0, let file = files[path], file.lines.indices.contains(line - 1) else { return nil }
+        return NSRange(location: file.starts[line - 1], length: file.lengths[line - 1])
+    }
+    /// For an older visible build with no live anchor, only relocate exact,
+    /// unique lines. Repeated wording is too weak to justify moving the view.
+    public func relocated(_ hit: Hit, from old: SyncTeXIndex, to path: String) -> Hit? {
+        guard let source = old.files[hit.path], source.lines.indices.contains(hit.line - 1),
+            let file = files[path]
+        else { return nil }
+        let text = source.lines[hit.line - 1]
+        guard source.unique[text] == hit.line, let line = file.unique[text], line > 0 else { return nil }
+        return forward(path, line: line, progress: hit.progress)
+    }
+    public func forward(_ path: String, line: Int, progress: Double = 0) -> Hit? {
+        guard let list = files[path]?.rows[line], !list.isEmpty else { return nil }
+        let position = Double(list.count) * min(1, max(0, progress))
+        return list[min(list.count - 1, Int(position))]
+    }
+    /// The nearest printed source lines bracketing a gap. The caller decides
+    /// which are actually on screen and whether interpolation is appropriate.
+    public func neighbors(_ path: String, line: Int) -> (Hit?, Hit?) {
+        guard line < Int.max, let file = files[path] else { return (nil, nil) }
+        let index = file.printed.lowerBound(line)
+        let next = file.printed.lowerBound(line + 1)
+        return (
+            index > 0 ? file.rows[file.printed[index - 1]]?.last : nil,
+            next < file.printed.count ? file.rows[file.printed[next]]?.first : nil
+        )
+    }
+    public func reverse(page: Int, x: Double?, y: Double, within radius: Double) -> Hit? {
+        guard let list = pages[page] else { return nil }
+        var low = 0
+        var high = list.count
+        while low < high {
+            let middle = (low + high) / 2
+            if list[middle].y < y - radius { low = middle + 1 } else { high = middle }
+        }
+        var best: Hit?
+        var score = Double.infinity
+        for row in list[low...] {
+            if row.y > y + radius { break }
+            let dy = abs(row.y - y)
+            guard dy < score else { continue }
+            let dx = x.map { max(row.x - $0, $0 - row.endX, 0) } ?? 0
+            // Horizontal extent disambiguates two lines of TeX on one
+            // baseline without letting long margins overpower nearby rows.
+            let distance = dy + min(12, dx / 4)
+            if distance < score {
+                score = distance
+                best = row
+            }
+        }
+        return best
+    }
+
+    /// A queued map can outlive its work directory. Capture the bytes and
+    /// input aliases before the next pass can reuse that directory.
+    struct Snapshot: Sendable {
+        let roots: [String]
+        let input: BuildInput
+        let bytes: Data
+
+        init?(pdf: URL, input: BuildInput, previousRoots: [URL] = []) {
+            let folder = pdf.deletingLastPathComponent()
+            roots = ([folder] + previousRoots).map { String(SyncTeXIndex.scratchPath($0.path)) + "/" }
+            self.input = input
+            let sidecar = folder.appendingPathComponent(input.job + (input.full ? ".synctex.gz" : ".synctex"))
+            guard let bytes = SyncTeXIndex.read(sidecar) else { return nil }
+            self.bytes = bytes
+        }
+    }
+
+    convenience init?(pdf: URL, input: BuildInput) {
+        guard let snapshot = Snapshot(pdf: pdf, input: input) else { return nil }
+        self.init(snapshot)
+    }
+
+    init?(_ snapshot: Snapshot) {
+        let input = snapshot.input
+        guard let decoded = snapshot.bytes.withUnsafeBytes({ raw in
+            Self.decode(raw.bindMemory(to: UInt8.self), roots: snapshot.roots, input: input)
+        })
+        else { return nil }
+        var files = [String: Source]()
+        var pages = [Int: [Hit]]()
+        for (path, runs) in decoded.runs {
+            guard let data = input.source[path] else { continue }
+            let file = Source(data, runs: runs, path: path)
+            files[path] = file
+            for line in file.printed {
+                for hit in file.rows[line] ?? [] { pages[hit.page, default: []].append(hit) }
+            }
+        }
+        guard !pages.isEmpty else { return nil }
+        for page in pages.keys {
+            pages[page]?.sort { ($0.y, $0.x, $0.line) < ($1.y, $1.x, $1.line) }
+        }
+        self.files = files
+        self.pages = pages
+        pageCount = decoded.count
+    }
+
+    // gzdopen transparently handles live (plain) and clean (gzip) passes.
+    // Missing, malformed, truncated or oversized data disables navigation,
+    // never the preview. Do not follow links or open paths from the file.
+    private static func read(_ url: URL) -> Data? {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, let file = gzdopen(fd, "rb")
+        else {
+            close(fd)
+            return nil
+        }
+        defer { gzclose(file) }
+        var bytes = Data()
+        var block = [UInt8](repeating: 0, count: 65536)
+        while bytes.count <= 64 * 1024 * 1024 {
+            let size = gzread(file, &block, 65536)
+            if size == 0 {
+                var code: Int32 = 0
+                _ = gzerror(file, &code)
+                return code == Z_OK && gzeof(file) != 0 ? bytes : nil
+            }
+            if size < 0 { break }
+            bytes.append(block, count: Int(size))
+        }
+        return nil
+    }
+
+    private struct Run {
+        let page: Int
+        var x: Double
+        var endX: Double
+        let y: Double
+    }
+    private struct Decoded {
+        var count = 0
+        var runs = [String: [Int: [Run]]]()
+    }
+    // macOS may spell the same temporary root /var or /private/var.
+    // Foundation's file URL standardization can change its answer when a
+    // job directory disappears. Resolve these names entirely in memory.
+    private static func scratchPath(_ text: String) -> Substring {
+        if text.hasPrefix("/private/var/") || text.hasPrefix("/private/tmp/") {
+            return text.dropFirst("/private".count)
+        }
+        return text[...]
+    }
+
+    private static func sourcePath(_ recorded: String, roots: [String]) -> String? {
+        var name = scratchPath(recorded)
+        if name.first == "/" {
+            guard let root = roots.first(where: { name.hasPrefix($0) }) else { return nil }
+            name = name.dropFirst(root.count)
+        }
+        var parts = [Substring]()
+        for part in name.split(separator: "/") {
+            if part == "." { continue }
+            if part == ".." {
+                guard parts.popLast() != nil else { return nil }
+            } else {
+                parts.append(part)
+            }
+        }
+        return parts.joined(separator: "/")
+    }
+
+    /// Read pdfTeX v1 glyph runs, not the nested boxes that attribute an
+    /// entire paragraph to its final source line. Ignore external inputs.
+    private static func decode(
+        _ bytes: UnsafeBufferPointer<UInt8>, roots: [String], input: BuildInput
+    ) -> Decoded? {
+        guard bytes.starts(with: "SyncTeX Version:1\n".utf8) else { return nil }
+        var result = Decoded()
+        var tags = [Int: String]()
+        var unit = 1.0
+        var mag = 1000.0
+        var ox = 0.0
+        var oy = 0.0
+        var cursor = 0
+        var page = 0
+        var pageBottom: Int?
+        var previous = 0
+        var inContent = false
+        var runs = 0
+        var current: (tag: Int, line: Int, run: Run)?
+        func flush() {
+            if let item = current, let path = tags[item.tag] {
+                result.runs[path, default: [:]][item.line, default: []].append(item.run)
+                runs += 1
+            }
+            current = nil
+        }
+        // LaTeX's centered page number inherits the line at shipout,
+        // sometimes the very sentence we want. Only skip a glyph on
+        // the outer box's bottom baseline between equal positive kerns.
+        // A second, distant body occurrence must still be ambiguous.
+        func kern(at offset: Int) -> Int? {
+            guard offset < bytes.count, bytes[offset] == 107 else { return nil }
+            let record = bytes[offset...].prefix(128).prefix(while: { $0 != 10 })
+            guard let colon = record.lastIndex(of: 58) else { return nil }
+            return Int(String(decoding: record[(colon + 1)...], as: UTF8.self))
+        }
+        while cursor < bytes.count {
+            let start = cursor
+            defer { previous = start }
+            while cursor < bytes.count, bytes[cursor] != 10 { cursor += 1 }
+            let end = cursor
+            cursor += 1
+            guard start < end else { continue }
+            var i = start + 1
+            func consume(_ b: UInt8) -> Bool {
+                guard i < end, bytes[i] == b else { return false }
+                i += 1
+                return true
+            }
+            func number() -> Int? {
+                let negative = consume(45)
+                let first = i
+                var value = 0
+                while i < end, bytes[i] >= 48, bytes[i] <= 57 {
+                    if value > 214_748_364 { return nil }
+                    value = value * 10 + Int(bytes[i] - 48)
+                    i += 1
+                }
+                return i == first ? nil : negative ? -value : value
+            }
+            switch bytes[start] {
+            case 91 where page > 0 && pageBottom == nil:  // outer vertical box
+                guard number() != nil, consume(44), number() != nil else { continue }
+                if consume(44) { _ = number() }
+                guard consume(58), number() != nil, consume(44) else { continue }
+                pageBottom = number()
+            case 120 where page > 0:  // x<tag>,<line>[,<column>]:<h>,<v>
+                guard let tag = number(), tags[tag] != nil, consume(44), let line = number(), line > 0 else {
+                    continue
+                }
+                if consume(44) { _ = number() }
+                guard consume(58), let h = number(), consume(44), let v = number() else { continue }
+                if v == pageBottom, let left = kern(at: previous), left > 0, left == kern(at: cursor) {
+                    continue
+                }
+                let scale = unit * mag / 1000 / 65781.76
+                let x = (Double(h) + ox) * scale
+                let y = (Double(v) + oy) * scale
+                guard abs(x) < 30000, abs(y) < 30000 else { continue }
+                if let last = current, last.tag == tag, last.line == line, abs(last.run.y - y) < 5 {
+                    current?.run.x = min(x, last.run.x)
+                    current?.run.endX = max(x, last.run.endX)
+                } else {
+                    flush()
+                    guard runs < 500_000 else { return nil }
+                    current = (tag, line, Run(page: page, x: x, endX: x, y: y))
+                }
+            case 123 where inContent:
+                guard page == 0, let n = number(), n == result.count + 1 else { return nil }
+                page = n
+                pageBottom = nil
+            case 125 where inContent:
+                guard page > 0, number() == page else { return nil }
+                flush()
+                result.count = page
+                page = 0
+            case 73:  // Input:
+                guard bytes[start..<end].starts(with: "Input:".utf8) else { continue }
+                i = start + 6
+                guard let tag = number(), consume(58), end - i < 8192 else { continue }
+                guard let recorded = String(bytes: bytes[i..<end], encoding: .utf8),
+                    !recorded.contains("\0")
+                else { continue }
+                guard let path = sourcePath(recorded, roots: roots), input.source[path] != nil else { continue }
+                tags[tag] = path
+            case 80 where inContent:
+                if page == 0 && bytes[start..<end].elementsEqual("Postamble:".utf8) {
+                    // A truncated plain sidecar may have a complete page
+                    // and even the Postamble marker, but no final count.
+                    guard cursor < bytes.count else { return nil }
+                    let tail = bytes[cursor...].prefix(512).split(separator: 10)
+                    guard let header = tail.first, header.starts(with: "Count:".utf8),
+                        let count = Int(String(decoding: header.dropFirst(6), as: UTF8.self)), count > 0,
+                        tail.contains(where: { $0.elementsEqual("Post scriptum:".utf8) })
+                    else { return nil }
+                    return result
+                }
+            default:
+                guard !inContent else { continue }
+                let parts = String(decoding: bytes[start..<end], as: UTF8.self).split(separator: ":")
+                if parts.first == "Content" {
+                    guard mag > 0, unit > 0, unit <= 1e6, mag < 1e6 else { return nil }
+                    inContent = true
+                } else if parts.count == 2, let value = Double(parts[1]) {
+                    switch parts[0] {
+                    case "Unit": unit = value
+                    case "Magnification": mag = value
+                    case "X Offset": ox = value
+                    case "Y Offset": oy = value
+                    default: break
+                    }
+                }
+            }
+        }
+        return nil
+    }
+}
+
+extension Array where Element == Int {
+    fileprivate func lowerBound(_ value: Int) -> Int {
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = (low + high) / 2
+            if self[mid] < value { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
+}

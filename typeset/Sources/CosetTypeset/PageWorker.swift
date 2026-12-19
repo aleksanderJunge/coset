@@ -239,7 +239,7 @@ final class PageWorker {
         let state = try send(UInt32.max - 1)
         if state == 5 { return .running }
         runningWhole = false
-        let copy = try Scratch(taking: whole, as: "whole")
+        let copy = try Scratch(taking: whole, as: "whole", navigationRoots: [seed, cursor, run])
         guard state == 3 else { return .failed }
         // A successful job can outlive this checkpoint and become the
         // next preview seed. Give it its own lookup tree and format.

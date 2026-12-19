@@ -63,6 +63,8 @@ public struct TypesetResult: Sendable {
     public internal(set) var bibliography: Bool
     /// A temporary location for SyncTeX. Use pdf for the stable byte snapshot.
     public internal(set) var pdfFile: URL?
+    /// Stable source mapping for this PDF, independent of subsequent builds.
+    public internal(set) var navigation: SyncTeXIndex?
     /// Basenames reported by a successful normal pass. No project paths
     /// or speculative preview inputs are used to refine editor completions.
     public internal(set) var installedPackages: Set<String>?
@@ -89,6 +91,9 @@ struct Stopwatch {
 /// project checkout is ever used as a compiler working directory.
 final class Scratch {
     let url: URL
+    /// A resumed pdfTeX process may have opened inputs before its completed
+    /// scratch directory moved. Only these worker-owned roots are aliases.
+    private(set) var navigationRoots = [URL]()
 
     static func location(_ name: String) -> URL {
         FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
@@ -108,8 +113,9 @@ final class Scratch {
             at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     }
 
-    init(taking original: URL, as name: String) throws {
+    init(taking original: URL, as name: String, navigationRoots: [URL] = []) throws {
         url = Self.location(name)
+        self.navigationRoots = navigationRoots + [original]
         try FileManager.default.moveItem(at: original, to: url)
     }
 

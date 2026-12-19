@@ -259,17 +259,10 @@ struct PreviewPane: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: "doc.richtext").foregroundStyle(Paint.faint).font(.system(size: 13))
-                Text(
-                    p.showingProposals
-                        ? "Proposed PDF"
-                        : p.hasReviewEdits && p.reviewView == .original ? "Original PDF" : "Preview"
-                )
-                .lineLimit(1).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Paint.body)
-                .help(
-                    p.showingProposals
-                        ? "The PDF includes proposed edits. Choose Original or Proposed when exporting."
-                        : "The PDF shows approved text.")
+                ViewThatFits(in: .horizontal) {
+                    readingControl(compact: false).fixedSize()
+                    readingControl(compact: true).fixedSize()
+                }
                 Spacer(minLength: 3)
                 pageControl
                 Spacer(minLength: 1)
@@ -323,14 +316,53 @@ struct PreviewPane: View {
         }
         .clipped()
     }
+    private func readingControl(compact: Bool) -> some View {
+        let mode = p.holdingPDF ? "Held" : p.linkScrolling ? "Linked" : "Independent"
+        let icon = p.holdingPDF ? "pin.fill" : p.linkScrolling ? "link" : "rectangle.split.2x1"
+        let title = p.showingProposals ? "Proposed PDF" : "Original PDF"
+        return HStack(spacing: 10) {
+            Menu {
+                Toggle("Link Scrolling", isOn: Binding(get: { p.linkScrolling }, set: { _ in p.reading.toggleLink() }))
+                Button(p.holdingPDF ? "Back to Writing" : "Hold PDF") { p.reading.toggleHold() }
+            } label: {
+                if compact { Image(systemName: icon) }
+                else { Label(mode, systemImage: icon) }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
+            .accessibilityLabel("PDF scrolling").accessibilityValue(mode)
+            .help(p.holdingPDF ? "PDF held. Browse here while you write." :
+                p.linkScrolling ? "Source and PDF scroll together" : "Source and PDF scroll independently")
+            if p.holdingPDF {
+                Button { p.reading.toggleHold() } label: {
+                    if compact { Image(systemName: "arrow.uturn.backward") }
+                    else { Text("Back to Writing") }
+                }
+                .buttonStyle(.plain).foregroundStyle(Paint.accent).font(.system(size: 12, weight: .medium))
+                .accessibilityLabel("Back to Writing").help("Back to Writing  ⌃⌘H")
+            }
+            if p.hasReviewEdits {
+                Group {
+                    if compact { Image(systemName: p.showingProposals ? "doc.badge.plus" : "doc.plaintext") }
+                    else { Text(title) }
+                }
+                .lineLimit(1).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Paint.body)
+                .accessibilityLabel(title)
+                .help(p.showingProposals
+                    ? "The PDF includes proposed edits. Choose Original or Proposed when exporting."
+                    : "The PDF shows approved text.")
+            }
+        }
+    }
+
     var pageControl: some View {
         HStack(spacing: 4) {
-            ToolButton("chevron.up", "Previous page", small: true) { p.preview?.goToPreviousPage(nil) }
+            ToolButton("chevron.up", "Previous page", small: true) { p.preview?.stepPage(false) }
                 .disabled(p.page <= 1)
             Text("\(p.pageCount==0 ? 0:p.page) / \(p.pageCount)").font(.system(size: 11.5, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(Paint.body).fixedSize()
-            ToolButton("chevron.down", "Next page", small: true) { p.preview?.goToNextPage(nil) }
+            ToolButton("chevron.down", "Next page", small: true) { p.preview?.stepPage(true) }
                 .disabled(p.page >= p.pageCount)
         }
     }

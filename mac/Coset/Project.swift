@@ -41,6 +41,10 @@ final class Project: ObservableObject {
     }
     private(set) var typesetter = Project.makeTypesetter()
     let references = ReferenceNavigation()
+    lazy var reading = ReadingCoordinator(self)
+    private(set) var readingMap: ReadingMap?
+    @Published var linkScrolling = false
+    @Published var holdingPDF = false
     let vimStatus = VimStatus()
     private(set) lazy var vimMarks = VimMarks(defaults: defaults, projectKey: draftKey)
     let git: GitController
@@ -114,12 +118,18 @@ final class Project: ObservableObject {
     @Published var ready = false
     @Published var files = [ProjectFile]()
     @Published var openIDs = [String]()
-    @Published var activeID = ""
-    @Published var masterID = ""
+    @Published var activeID = "" {
+        didSet { if activeID != oldValue { reading.cancel() } }
+    }
+    @Published var masterID = "" {
+        didSet { if masterID != oldValue { reading.reset() } }
+    }
     @Published var sidebar = true
     @Published var showLineAuthors = false
     @Published var suggesting = false
-    @Published var reviewView: ReviewView = .suggestions
+    @Published var reviewView: ReviewView = .suggestions {
+        didSet { if reviewView != oldValue { reading.cancel() } }
+    }
     var reviewTexts = [String: ReviewText]()
     @Published var suggestions = [Suggestion]()
     let reviewInbox = ReviewInbox()
@@ -144,6 +154,15 @@ final class Project: ObservableObject {
     }
     @Published var pane: NavigationPane = .files
     @Published var layout: WorkspaceMode = .split {
+        willSet {
+            guard newValue != layout else { return }
+            if newValue == .paper, let editor, editor.fileID == activeID {
+                savedPositions[activeID] = editor.selectedRange()
+                savedMarks[activeID] = anchor(activeID, editor.selectedRange())
+                scrollPositions[activeID] = editor.visibleRect.origin
+            }
+            reading.layoutChanging(to: newValue)
+        }
         didSet { if layout != oldValue { references.dismiss() } }
     }
     private(set) var historyBrowser: FileHistory?
@@ -275,6 +294,7 @@ final class Project: ObservableObject {
         automaticCommands = defaults.object(forKey: "editor.automaticCommands") as? Bool ?? true
         continueLists = defaults.object(forKey: "editor.continueLists") as? Bool ?? true
         suggesting = defaults.bool(forKey: projectKey + ".suggesting")
+        linkScrolling = defaults.bool(forKey: projectKey + ".linkScrolling")
         live = defaults.object(forKey: projectKey + ".live") as? Bool ?? true
         service.received = { [weak self] v in self?.receive(v) }
         service.disconnected = { [weak self] why in
@@ -304,6 +324,7 @@ final class Project: ObservableObject {
         editor?.vim.reset()
         reviewNotebook.flush()
         closed = true
+        reading.close()
         resetPages()
         heartbeat?.invalidate()
         heartbeat = nil
@@ -715,6 +736,7 @@ final class Project: ObservableObject {
     }
 
     func changePreviewSource() {
+        reading.cancel()
         updateIndex()
         // An export fallback or a late result must never cross from the
         // proposed version to Original, or back, after a failed compilation.
@@ -964,6 +986,8 @@ extension Project {
             }
         }
         ready = false
+        reading.reset()
+        readingMap = nil
         deferredWork?.cancel()
         deferredWork = nil
         deferred.removeAll()
@@ -1103,7 +1127,13 @@ extension Project {
         if live {
             build()
         } else {
-            resetPages()
+            // Pausing a current preview does not invalidate its source map.
+            if lastPDF != nil && pageVersion == pdfVersion {
+                paper?.surface.clear()
+                pageMilliseconds = nil
+            } else {
+                resetPages()
+            }
             cancelBuildTimer()
             typesetter.anticipate(nil)
         }
@@ -1239,6 +1269,7 @@ extension Project {
         buildSerial += 1
         let serial = buildSerial
         let containsDrafts = showingProposals
+        let readingBuild = ReadingBuild(self)
         let sourceRevision = indexRevision
         typesetter.submit(input, focus: typesetFocus) { [weak self] result in
             guard let self, !self.closed, self.master?.path == input.master else { return }
@@ -1258,6 +1289,7 @@ extension Project {
             self.result = result
             if let pdf = result.pdf {
                 if result.previewDuration == nil || self.latestApplied != serial {
+                    self.readingMap = result.navigation.map { ReadingMap(readingBuild, $0) }
                     self.pdfVersion = version
                     self.lastPDF = pdf
                 }
@@ -1273,47 +1305,14 @@ extension Project {
                 }
                 self.latestApplied = serial
             } else if version == self.pageVersion {
+                self.reading.failed(version: version)
                 self.paper?.surface.clear()
                 self.pageMilliseconds = nil
             }
             self.editor?.needsDisplay = true
         }
     }
-    func jumpToPDF() {
-        guard let f = active, let url = result?.pdfFile else {
-            notify("Typeset successfully before jumping to the PDF")
-            return
-        }
-        if layout == .source { layout = .split }
-        typesetter.synctex(
-            ["view", "-i", "\(line):\(max(1,column)):./\(f.path)", "-o", url.lastPathComponent],
-            in: url.deletingLastPathComponent()
-        ) { [weak self] info in
-            guard let self, let page = Int(info["Page"] ?? ""), let y = Double(info["y"] ?? "") else {
-                self?.notify("No typeset location for this line")
-                return
-            }
-            self.preview?.reveal(page: page, y: y)
-        }
-    }
-    func jumpToSource(page: Int, x: Double, y: Double) {
-        guard let url = result?.pdfFile else { return }
-        typesetter.synctex(
-            ["edit", "-o", "\(page):\(x):\(y):\(url.lastPathComponent)"], in: url.deletingLastPathComponent()
-        ) { [weak self] info in
-            guard let self, let path = info["Input"], let line = Int(info["Line"] ?? "") else {
-                self?.notify("No matching source here")
-                return
-            }
-            let match = self.files.filter { path == $0.path || path.hasSuffix("/" + $0.path) }
-                .max { $0.path.count < $1.path.count }
-            if let match {
-                self.navigate(match.id, line: line)
-            } else {
-                self.notify("That location is outside the project")
-            }
-        }
-    }
+    func jumpToPDF() { reading.toPDF() }
     func export() {
         guard !exporting, let plan = ReviewExport(self) else { return }
         let choice = PDFExportChoice(plan)

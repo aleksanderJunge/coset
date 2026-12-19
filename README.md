@@ -57,6 +57,16 @@ Choose **Edit → Vim Mode** for modal editing. Press **i** to insert and **Esca
 
 With **Live** on, let the first build finish, then type in a paragraph you can see in the preview. Coset prepares common font styles in the background to reduce delays the first time you use bold, italic or monospaced text. Coset can resume TeX near the cursor and redraw the visible pages while the complete document finishes in the background. **Page** in the status bar shows the time from the page request through drawing. Changing the preamble, moving to another file or using a different TeX distribution can require a regular build. Search and SyncTeX use the complete document. Export starts a fresh build with MacTeX.
 
+### Reading source and PDF together
+
+**⌘-click** a source line or press **⇧⌘J** at the caret. The matching line in the PDF appears at the same visible height when there is room. **⌘-click** or double-click the PDF to go back to source, including across files.
+
+- Choose **Link Scrolling** from the preview menu or **View** (⌃⌘L). The pane you scroll leads. The other pane follows matching text. The source stays in the current file until you explicitly jump. This setting starts off and is saved locally for each paper.
+- Choose **Hold PDF** (⌃⌘H) to browse the live PDF while writing. **Back to Writing** (⌃⌘H again) returns to the visible caret or the current passage if the caret is offscreen. Your link choice is preserved.
+- On a reference, right-click and choose **Show Definition in PDF**, or press **⌃⌥⌘J**. This holds the typeset statement beside the source. **Go to Definition** (⌃⌘J) still visits the source definition.
+
+See [Keep your place](docs/KeepYourPlace.md) for the Example Paper walkthrough and how to check navigation offline.
+
 ## References, citations and completion
 
 In **Example Paper**, try these in `main.tex` before the bibliography. You can leave Live typesetting off.

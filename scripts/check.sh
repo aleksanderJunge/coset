@@ -47,5 +47,6 @@ swiftc "${common[@]}" -I "$typeset" -L "$typeset" -lCosetTypeset tests/NativeSmo
 COSET_PROFILE="$PWD/typeset/Sources/CosetTypeset/Typeset.sb" .build/NativeSmoke
 swiftc "${common[@]}" mac/Coset/{VimConfiguration,VimText,TeXPairs,SourceEdit,VimSurround}.swift tests/VimSmoke.swift -o .build/VimSmoke
 .build/VimSmoke
+scripts/qa.sh --reading
 scripts/qa.sh --integration
 python3 -B tests/updater.py

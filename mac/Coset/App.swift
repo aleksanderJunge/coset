@@ -423,7 +423,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             guard !p.switchingBranch else { return }
             if p.suggestionPanel != nil, let input = p.window?.firstResponder as? NSTextView,
                 !(input is SourceView),
-                ["comment", "bold", "emph", "math", "complete", "definition", "uses", "referenceBack"]
+                ["comment", "bold", "emph", "math", "complete", "definition", "pdfDefinition", "uses", "referenceBack"]
                     .contains(action)
             {
                 // Never send a formatting shortcut from a proposed edit to the live paper.
@@ -465,6 +465,9 @@ final class CosetApp: NSObject, NSApplicationDelegate {
             case "math": p.editor?.wrap("$")
             case "complete": p.editor?.complete(nil)
             case "definition": p.references.definition()
+            case "pdfDefinition": p.references.definitionInPDF()
+            case "linkScrolling": p.reading.toggleLink()
+            case "holdPDF": p.reading.toggleHold()
             case "uses": p.references.findUses()
             case "references": p.references.showReport()
             case "referenceBack": p.references.back()
@@ -562,6 +565,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         add(edit, "Find…", "find", "f")
         add(edit, "Find in Project…", "search", "f", [.command, .shift])
         add(edit, "Go to Definition", "definition", "j", [.control, .command])
+        add(edit, "Show Definition in PDF", "pdfDefinition", "j", [.control, .option, .command])
         add(edit, "Find All References", "uses", "r", [.control, .command])
         add(edit, "Go Back", "referenceBack", "[")
         add(edit, "Complete", "complete", " ", [.control, .option])
@@ -583,6 +587,8 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         add(view, "Source Only", "source", "1")
         add(view, "Source and PDF", "split", "2")
         add(view, "PDF Only", "preview", "3")
+        add(view, "Link Scrolling", "linkScrolling", "l", [.control, .command])
+        add(view, "Hold PDF", "holdPDF", "h", [.control, .command])
         add(view, "Source Control", "git", "g", [.control, .command])
         add(view, "Check References", "references")
         add(view, "Suggestions", "suggestions")
@@ -610,6 +616,10 @@ final class CosetApp: NSObject, NSApplicationDelegate {
 extension CosetApp: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         if let item = menu.items.first(where: { $0.representedObject as? String == "lineAuthors" }) {
+            let link = menu.items.first { $0.representedObject as? String == "linkScrolling" }
+            link?.state = current?.linkScrolling == true ? .on : .off
+            let hold = menu.items.first { $0.representedObject as? String == "holdPDF" }
+            hold?.title = current?.holdingPDF == true ? "Back to Writing" : "Hold PDF"
             item.title = current?.showLineAuthors == true ? "Hide Line Authors" : "Show Line Authors"
             let inspect = menu.items.first { $0.representedObject as? String == "inspectLine" }
             inspect?.isHidden = current?.showLineAuthors != true || current?.active?.isSource != true

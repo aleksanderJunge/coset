@@ -12,6 +12,9 @@ record=last-qa
 if [[ "${1:-}" == "--integration" && -x .build/Checks/Coset.app/Contents/MacOS/Coset ]]; then
     build=Checks
     record=last-integration
+elif [[ "${1:-}" == "--reading" && -x .build/Checks/Coset.app/Contents/MacOS/Coset ]]; then
+    build=Checks
+    record=last-reading
 fi
 echo "$COSET_HOME" > .build/$record
 echo "QA home: $COSET_HOME"

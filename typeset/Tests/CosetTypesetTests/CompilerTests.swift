@@ -208,15 +208,20 @@ struct CompilerTests {
 
     @Test func liveNavigationAfterACleanBuild() throws {
         let session = Typesetter()
-        try #require(session.build(snapshot(clean: true)).pdf != nil)
+        let first = session.build(snapshot(clean: true))
+        try #require(first.pdf != nil)
+        #expect(first.navigation?.forward("parts/proof.tex", line: 4)?.page == 1)
         let query = ["view", "-i", "4:1:./parts/proof.tex", "-o", "main.pdf"]
         func location() throws -> String {
             try Tool.run("synctex", query, folder: session.folder).1
         }
         #expect(try location().contains("Page:1"))
         let moved = fragment.replacingOccurrences(of: "First paragraph.", with: "First paragraph. \\newpage")
-        try #require(session.build(snapshot(proof: moved)).pdf != nil)
+        let second = session.build(snapshot(proof: moved))
+        try #require(second.pdf != nil)
         #expect(try location().contains("Page:2"))
+        #expect(second.navigation?.forward("parts/proof.tex", line: 4)?.page == 2)
+        #expect(first.navigation?.forward("parts/proof.tex", line: 4)?.page == 1)
         #expect(FileManager.default.fileExists(atPath: session.folder.appendingPathComponent("main.synctex").path))
     }
 
@@ -252,6 +257,9 @@ struct CompilerTests {
         try #require(updates.count == 2)
         #expect(updates[0].accelerated)
         #expect(updates[1].previewDuration != nil)
+        for result in updates {
+            #expect(result.navigation?.forward("parts/proof.tex", line: 4)?.page == 1)
+        }
         let actual = try #require(updates[0].pdf)
         let expected = try #require(Typesetter().build(snapshot(proof: final, clean: true)).pdf)
         #expect(!FastPreview.equivalent(prior, actual))
@@ -266,11 +274,23 @@ struct CompilerTests {
         let engine = Typesetter()
         let input = snapshot()
         let fast = try makePreview(input, engine: engine)
+        var queued = [SyncTeXIndex.Snapshot]()
         for text in ["\\newpage\n" + fragment, fragment, "\\newpage\n" + fragment] {
-            let quick = try fast.pass(snapshot(proof: text))
+            let quick = try fast.pass(snapshot(proof: text), indexing: {
+                queued.append($0)
+                return nil
+            })
             let actual = try #require(quick.pdf)
             let expected = try #require(engine.build(snapshot(proof: text, clean: true)).pdf)
             #expect(FastPreview.equivalent(expected, actual))
+        }
+        // Decode only after the scratch directories have been recycled.
+        // Every captured map must still describe its own PDF.
+        try #require(queued.count == 3)
+        for (i, item) in queued.enumerated() {
+            let index = try #require(SyncTeXIndex(item))
+            let line = i == 1 ? 4 : 5
+            #expect(index.forward("parts/proof.tex", line: line)?.page == (i == 1 ? 1 : 2))
         }
     }
 

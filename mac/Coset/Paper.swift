@@ -19,6 +19,10 @@ private final class PaperPages: NSObject, PDFDocumentDelegate {
 final class PaperView: PDFView {
     weak var project: Project?
     private(set) var displayed: Data?
+    var map: ReadingMap?
+    var pin: ReadingPin?
+    private var resizeSpot: Spot?
+    private var preserving = false
     struct Reading: Equatable {
         let origin: CGPoint
         let size: CGSize
@@ -43,6 +47,7 @@ final class PaperView: PDFView {
         DispatchQueue.main.async { [weak self] in self?.tileDrawn?(id, area, scale) }
     }
     func align(to position: Reading) {
+        resizeSpot = nil
         applying = true
         fitWidth = position.fit
         if fitWidth { fit() } else if abs(scaleFactor - position.scale) > 0.0001 { scaleFactor = position.scale }
@@ -91,39 +96,64 @@ final class PaperView: PDFView {
             self, selector: #selector(changed(_:)), name: .PDFViewScaleChanged, object: self)
     }
     deinit { NotificationCenter.default.removeObserver(self) }
+    private var focusSpot: Spot? {
+        if let pin, pin.map === map, let actual = fraction(pin.hit),
+            abs(actual - pin.fraction) < 0.005 {
+            return Spot(page: pin.hit.page, y: pin.hit.y, fraction: pin.fraction)
+        }
+        return spot(at: 0.5)
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        if !applying && !preserving && project != nil && bounds.size != newSize && resizeSpot == nil {
+            resizeSpot = focusSpot
+        }
+        super.setFrameSize(newSize)
+    }
     override func layout() {
         super.layout()
         if abs(bounds.width - lastWidth) > 0.5, fitWidth && bounds.width > 90 {
             lastWidth = bounds.width
             fit()
         }
+        if let position = resizeSpot, !applying, !preserving {
+            resizeSpot = nil
+            place(position)
+        }
+    }
+    private func zoomKeepingPlace(_ change: () -> Void) {
+        let position = applying || preserving ? nil : (resizeSpot ?? focusSpot)
+        preserving = true
+        change()
+        if let position {
+            layoutDocumentView()
+            place(position)
+        }
+        preserving = false
+        report()
     }
     func fit() {
         guard let page = document?.page(at: 0) else { return }
         fitWidth = true
         let w = page.bounds(for: .mediaBox).width
         let next = max(minScaleFactor, min(maxScaleFactor, (bounds.width - 36) / max(1, w)))
-        if abs(next - scaleFactor) > 0.001 { scaleFactor = next }
-        report()
+        if abs(next - scaleFactor) > 0.001 { zoomKeepingPlace { scaleFactor = next } }
+        else { report() }
     }
     func magnify(_ factor: Double) {
         fitWidth = false
-        scaleFactor *= factor
-        report()
+        zoomKeepingPlace { scaleFactor *= factor }
     }
     func fitPage() {
         fitWidth = false
-        scaleFactor = scaleFactorForSizeToFit
-        report()
+        zoomKeepingPlace { scaleFactor = scaleFactorForSizeToFit }
     }
     func actual() {
         fitWidth = false
-        scaleFactor = 1
-        report()
+        zoomKeepingPlace { scaleFactor = 1 }
     }
     override func magnify(with event: NSEvent) {
         fitWidth = false
-        super.magnify(with: event)
+        zoomKeepingPlace { super.magnify(with: event) }
     }
     /// PDFKit may still have queued tiles when a preview leaves the hierarchy.
     /// Drop its callbacks, but never clear the document out from under them.
@@ -156,13 +186,14 @@ final class PaperView: PDFView {
             report()
         }
     }
-    private func restore(_ point: CGPoint) {
+    func restore(_ point: CGPoint) {
         guard let scroll = documentView?.enclosingScrollView else { return }
         scroll.automaticallyAdjustsContentInsets = false
         let clip = scroll.contentView
         let target = clip.constrainBoundsRect(NSRect(origin: point, size: clip.bounds.size))
         clip.scroll(to: target.origin)
         scroll.reflectScrolledClipView(clip)
+        report()
     }
     @objc private func changed(_ n: Notification) { report() }
     func report() {
@@ -173,38 +204,29 @@ final class PaperView: PDFView {
             self.pendingUpdate = false
             guard let p = self.project, p.preview === self else { return }
             let count = self.document?.pageCount ?? 0
-            let n = self.currentPage.flatMap { self.document?.index(for: $0) } ?? 0
+            let n = self.spot(at: 0.5).map { $0.page - 1 }
+                ?? self.currentPage.flatMap { self.document?.index(for: $0) } ?? 0
             let z = Int((self.scaleFactor * 100).rounded())
             if p.pageCount != count { p.pageCount = count }
             if n >= 0 && n < count && p.page != n + 1 { p.page = n + 1 }
             if p.zoom != z { p.zoom = z }
         }
     }
-    func reveal(page n: Int, y: Double) {
-        guard n > 0, let page = document?.page(at: n - 1) else { return }
-        let b = page.bounds(for: .mediaBox)
-        let r = CGRect(x: 0, y: b.height - y - 7, width: b.width, height: 18)
-        go(to: r, on: page)
-        let box = convert(r, from: page)
-        let flash = NSView(frame: box)
-        flash.wantsLayer = true
-        flash.layer?.backgroundColor = NSColor.coset.withAlphaComponent(0.19).cgColor
-        addSubview(flash)
-        NSAnimationContext.runAnimationGroup(
-            { ctx in
-                ctx.duration = 1.1
-                flash.animator().alphaValue = 0
-            }, completionHandler: { flash.removeFromSuperview() })
+    func stepPage(_ forward: Bool) {
+        project?.reading.input(.pdf)
+        if forward { goToNextPage(nil) } else { goToPreviousPage(nil) }
+        project?.reading.moved(.pdf)
     }
     override func mouseDown(with event: NSEvent) {
-        (superview as? PaperStack)?.surface.clear()
         let whereInView = convert(event.locationInWindow, from: nil)
         if let project, event.modifierFlags.contains(.command) || event.clickCount == 2,
             let page = page(for: whereInView, nearest: false), let index = document?.index(for: page)
         {
             let hit = convert(whereInView, to: page)
-            project.jumpToSource(page: index + 1, x: hit.x, y: page.bounds(for: .mediaBox).maxY - hit.y)
+            project.reading.toSource(from: self, page: index + 1, x: hit.x,
+                y: page.bounds(for: .mediaBox).maxY - hit.y, fraction: visibleFraction(at: whereInView))
         } else {
+            stack?.surface.clear()
             super.mouseDown(with: event)
         }
     }

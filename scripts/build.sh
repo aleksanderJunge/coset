@@ -44,7 +44,7 @@ case "${1:-}" in
             id=studio.coset.checks
         fi
         swiftflags=(-Onone -D COSET_QA -j 5)
-        more+=(tests/QA.swift tests/RecoveryQA.swift tests/ReferenceQA.swift tests/CitationQA.swift tests/CompletionQA.swift tests/WritingQA.swift)
+        more+=(tests/QA.swift tests/ReadingQA.swift tests/RecoveryQA.swift tests/ReferenceQA.swift tests/CitationQA.swift tests/CompletionQA.swift tests/WritingQA.swift)
         ;;
     "") ;;
     *) echo "Use scripts/build.sh [--release|--nightly|--tests|--qa]" >&2; exit 2 ;;

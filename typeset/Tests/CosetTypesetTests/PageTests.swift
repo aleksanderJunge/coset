@@ -86,7 +86,7 @@ struct PageTests {
                 #expect(frame == nil)
                 continue
             }
-            let valid = try #require(frame)
+            let valid = try #require(frame, "No page preview for \(text)")
             let reference = try #require(Typesetter().build(snapshot(text, clean: true)).pdf)
             let prefix = try #require(CGPDFDocument(CGDataProvider(data: valid.pdf as CFData)!))
             #expect(prefix.numberOfPages == 3)
@@ -246,6 +246,14 @@ struct PageTests {
         let resumed = try Tool.run("synctex", query, folder: fast)
         #expect(direct.1.contains("Page:3"))
         #expect(resumed.1 == direct.1)
+        let first = try Tool.run("synctex", ["view", "-i", "5:1:./main.tex", "-o", "main.pdf"], folder: session.folder)
+        let baseline = try #require(first.1.split(separator: "\n").first(where: { $0.hasPrefix("y:") }))
+        let y = try #require(Double(baseline.dropFirst(2)))
+        for update in updates {
+            #expect(update.navigation?.forward("chapters/body.tex", line: 7)?.page == 3)
+            let sentence = try #require(update.navigation?.forward("main.tex", line: 5))
+            #expect(sentence.page == 1 && abs(sentence.y - y) < 1)
+        }
         await withCheckedContinuation { c in session.close { c.resume() } }
         #expect(!FileManager.default.fileExists(atPath: fast.path))
     }

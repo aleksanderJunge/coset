@@ -160,7 +160,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         Syntax(#"(?m)(?<!\\)%[^\n]*"#, 0x54825e, 0x84b98a),
     ]
     static func make(_ project: Project) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = SourceScrollView()
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
         scroll.automaticallyAdjustsContentInsets = false
@@ -221,6 +221,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
                 window.makeFirstResponder(v)
             }
             v.restore(project.scrollPositions[v.fileID] ?? .zero)
+            project.reading.sourceReady(v)
         }
         return scroll
     }
@@ -272,6 +273,12 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         configure()
         needsDisplay = true
     }
+    var resizePassage: Passage? {
+        guard !applying, !fileID.isEmpty, project?.editor === self, window != nil, visibleRect.height > 40,
+            vimScroll.destination == nil else { return nil }
+        return visiblePassage(caret: true)
+    }
+
     func configure() {
         guard let project else { return }
         let options = VimSettings.shared.enabled ? vim.options : VimOptions()
@@ -282,6 +289,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         {
             return
         }
+        let place = resizePassage
         project.references.dismiss()
         cachedSize = project.fontSize
         numbered = lines
@@ -323,6 +331,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         applying = false
         highlight()
         updateReviewDecorations()
+        if let place { self.place(place) }
     }
     private var standard: [NSAttributedString.Key: Any] {
         [.font: codeFont, .foregroundColor: NSColor.sourceInk, .paragraphStyle: paragraph, .ligature: 0]
@@ -340,6 +349,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         if switched || selection == nil || !vim.enabled { vimScroll.stop(finish: !switched) }
         if switched && VimSettings.shared.enabled { vim.reset() }
         let origin = enclosingScrollView?.contentView.bounds.origin ?? visibleRect.origin
+        let passage = !switched && origin.y > 1 ? resizePassage : nil
         applying = true
         fileID = id
         announcedEdit = nil
@@ -368,7 +378,12 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         updateReviewDecorations(change: replaced.map { SourceEdit($0, inserted ?? "") })
         layoutManager?.ensureLayout(for: textContainer!)
         let target = switched ? (project?.scrollPositions[id] ?? .zero) : origin
-        restore(target)
+        if let passage, let replaced, let inserted, NSMaxRange(replaced) <= passage.offset {
+            let offset = passage.offset - replaced.length + inserted.utf16.count
+            place(.init(offset: offset, fraction: passage.fraction))
+        } else {
+            restore(target)
+        }
         applying = false
         if vim.enabled { vim.selectionChanged(remote: !switched) }
         if let project {
@@ -666,6 +681,9 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         if offset != NSNotFound, let uses = project.references.menuUses(at: offset) {
             menu.insertItem(uses, at: 0)
         }
+        if offset != NSNotFound, let pdf = project.references.menuPDFDefinition(at: offset) {
+            menu.insertItem(pdf, at: 0)
+        }
         if offset != NSNotFound, let jump = project.references.menuDefinition(at: offset) {
             menu.insertItem(jump, at: 0)
         }
@@ -811,8 +829,9 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         if event.modifierFlags.contains(.command) {
             let hit = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
             if hit != NSNotFound {
+                let fraction = visibleFraction(at: location)
                 setSelectedRange(NSRange(location: hit, length: 0))
-                project?.jumpToPDF()
+                project?.reading.toPDF(offset: hit, fraction: fraction)
             }
         } else {
             super.mouseDown(with: event)
@@ -854,7 +873,9 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         guard let r = position(offset) else { return }
         let inset =
             align == "t" ? 0 : (align == "b" ? visibleRect.height - r.height : (visibleRect.height - r.height) / 2)
+        project?.reading.input(.source)
         restore(CGPoint(x: visibleRect.minX, y: r.minY - inset))
+        project?.reading.moved(.source)
     }
     func row(containing offset: Int) -> Int {
         var lo = 0

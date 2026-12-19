@@ -26,7 +26,10 @@ final class VimScroll: NSObject {
         destination = nil
         cursor = nil
         if let view {
-            if finish { view.restore(CGPoint(x: view.visibleRect.minX, y: target)) }
+            if finish {
+                view.restore(CGPoint(x: view.visibleRect.minX, y: target))
+                view.project?.reading.moved(.source)
+            }
             view.needsDisplay = true
         }
     }
@@ -50,6 +53,7 @@ final class VimScroll: NSObject {
     /// endpoint. Quick repeats and direction reversals never queue animations.
     func page(from old: CGRect, to new: CGRect, animated: Bool) {
         guard let view, let clip = view.enclosingScrollView?.contentView else { return }
+        view.project?.reading.input(.source)
         let origin = clip.bounds.origin
         var y = (destination ?? origin.y) + new.minY - old.minY
         y = max(new.maxY - clip.bounds.height, min(y, new.minY))
@@ -64,6 +68,7 @@ final class VimScroll: NSObject {
             view.window != nil, abs(goal - origin.y) > 0.5
         else {
             view.restore(CGPoint(x: origin.x, y: goal))
+            view.project?.reading.moved(.source)
             return
         }
         start = origin.y
@@ -108,6 +113,7 @@ final class VimScroll: NSObject {
         caret.origin.y += (toCaret.minY - fromCaret.minY) * eased
         cursor = caret
         view.restore(CGPoint(x: view.visibleRect.minX, y: y))
+        view.project?.reading.moved(.source)
         view.needsDisplay = true
     }
 }

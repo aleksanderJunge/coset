@@ -91,6 +91,11 @@ final class Compiler {
                 // Live navigation uses the uncompressed sidecar directly in
                 // the private workspace. Keep normal flags for clean builds.
                 let options = draft ? ["-draftmode"] : [input.full ? "-synctex=1" : "-synctex=-1", "-recorder"]
+                if !draft {
+                    // Never read a previous pass's sidecar when a document disables SyncTeX.
+                    let ext = input.full ? ".synctex.gz" : ".synctex"
+                    try? fm.removeItem(at: folder.appendingPathComponent(jobname + ext))
+                }
                 let (status, log) = try Tool.run(
                     "pdflatex", Tool.flags + options + ["./" + input.master], folder: folder,
                     continuing: continuing)
@@ -155,7 +160,9 @@ final class Compiler {
             }
             let data = try Data(contentsOf: pdf)
             guard data.starts(with: [37, 80, 68, 70]) else { throw TypesetError("Invalid typesetter output.") }
+            let navigation = SyncTeXIndex(pdf: pdf, input: input)
             var success = result(data, file: pdf, Self.parse(last, file: input.master, success: true))
+            success.navigation = navigation
             success.installedPackages = PreviewFiles.installedPackages(
                 folder.appendingPathComponent(jobname + ".fls"))
             return success

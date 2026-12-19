@@ -15,6 +15,7 @@ public final class Typesetter {
     private let preview = DispatchQueue(label: "studio.coset.preview", qos: .userInitiated)
     private let regular = DispatchQueue(label: "studio.coset.regular", qos: .userInitiated)
     private let warming = DispatchQueue(label: "studio.coset.warm", qos: .utility)
+    private let intermediateMap = DispatchSemaphore(value: 1)
     private let compiler: Compiler
     private let pages: LivePages?
     public var folder: URL { compiler.folder }
@@ -237,12 +238,31 @@ public final class Typesetter {
         }
         let next = request.burst && !ProcessInfo.processInfo.isLowPowerModeEnabled
             && pages?.preparingOrReady != true ? focus : nil
+        var deferred: SyncTeXIndex.Snapshot?
         if let cache,
             let quick = try? cache.pass(
                 input, anticipating: next, checkpoint: { self.pages?.finishDocument(input, cache: cache) },
-                continuing: { self.canFinish(request) }),
+                indexing: { snapshot in
+                    if self.current(request) { return SyncTeXIndex(snapshot) }
+                    deferred = snapshot
+                    return nil
+                }, continuing: { self.canFinish(request) }),
             let pdf = quick.pdf
         {
+            if let snapshot = deferred {
+                // A newer edit is already waiting. Let it compile while we
+                // prepare at most one intermediate preview. The usual
+                // generation and publication checks still apply on main.
+                guard sameProject(request), intermediateMap.wait(timeout: .now()) == .success else { return }
+                warming.async { [weak self, intermediateMap] in
+                    defer { intermediateMap.signal() }
+                    guard let self, self.sameProject(request) else { return }
+                    var frame = quick
+                    frame.navigation = SyncTeXIndex(snapshot)
+                    self.deliver(frame, for: request)
+                }
+                return
+            }
             deliver(quick, for: request)
             guard current(request) else { return }
             pages?.check(input, pdf: pdf, reran: quick.passes > 1)

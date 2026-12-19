@@ -268,6 +268,50 @@ final class ReferenceNavigation: ObservableObject {
         ask(Request(file: editor.fileID, action: .definition, at: offset ?? range.location, selection: range))
     }
 
+    private func pdfReference(at offset: Int) -> ReferenceArgument? {
+        guard let editor = sourceEditor,
+            let arg = index?.documents[editor.fileID]?.argument(at: offset, forNavigation: true),
+            !arg.key.isEmpty, !arg.isParameter, !TeXReferences.citations.contains(arg.command)
+        else { return nil }
+        return arg
+    }
+
+    func definitionInPDF(at offset: Int? = nil) {
+        guard let p = project, let editor = sourceEditor else { return }
+        guard let index else { p.notify("Updating references. Try the label again in a moment."); return }
+        guard let arg = pdfReference(at: offset ?? editor.selectedRange().location) else {
+            p.notify("Place the caret in a reference to a label.")
+            return
+        }
+        let choices = index.definitions(arg.key, command: arg.command)
+        guard !choices.isEmpty else { p.notify("No definition for “\(arg.key)” in this document."); return }
+        guard choices.count == 1 else {
+            p.notify("“\(arg.key)” has \(choices.count) definitions. Use Go to Definition to choose one.")
+            return
+        }
+        guard let document = index.documents[editor.fileID], editor.matchesSource(document.text),
+            valid(choices[0]) else { p.notify("The source changed. Choose the reference again."); return }
+        dismiss()
+        p.reading.showDefinition(choices[0])
+    }
+
+    func menuPDFDefinition(at offset: Int) -> NSMenuItem? {
+        guard pdfReference(at: offset) != nil else { return nil }
+        let item = NSMenuItem(title: "Show Definition in PDF", action: #selector(contextPDF(_:)), keyEquivalent: "")
+        item.target = self
+        item.tag = generation
+        item.representedObject = offset
+        return item
+    }
+
+    @objc private func contextPDF(_ item: NSMenuItem) {
+        guard item.tag == generation, let offset = item.representedObject as? Int else {
+            project?.notify("The source changed. Choose the reference again.")
+            return
+        }
+        definitionInPDF(at: offset)
+    }
+
     func menuDefinition(at offset: Int) -> NSMenuItem? {
         guard let editor, let arg = index?.documents[editor.fileID]?.argument(at: offset, forNavigation: true),
             !arg.key.isEmpty
